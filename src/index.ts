@@ -213,15 +213,18 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   registerUiRpc(ctx, engineReady)
 
   function registerUiRpc(target: Context, ready: Promise<CollectorEngine>): void {
-    target.inject(['connection'], (connectionCtx) => {
-      const connection = (connectionCtx as unknown as {
-        connection?: {
-          register?: (ctx: unknown, channel: string, handler: unknown) => unknown
-          rpc?: { handle?: (channel: string, handler: unknown) => unknown }
-        }
-      }).connection
+    // register() 内部会用 owner.webServer 挂前缀路由，所以两个服务都要 inject，缺一个会退化成 404/405。
+    target.inject(['connection', 'webServer'], (connectionCtx) => {
+      const connection = serviceOf<{
+        register?: (ctx: unknown, channel: string, handler: unknown) => unknown
+        rpc?: { handle?: (channel: string, handler: unknown) => unknown }
+      }>(connectionCtx, 'connection')
       if (!connection) {
         logger.warn('[collector] 未找到 connection 服务，采集台不可用')
+        return
+      }
+      if (!serviceOf(connectionCtx, 'webServer')) {
+        logger.warn('[collector] 未找到 webServer 服务，/collector 路由无法挂载')
         return
       }
       const handler = createCollectorRpc({ engine: () => ready, version: PLUGIN_VERSION, logger })
