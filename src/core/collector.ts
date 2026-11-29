@@ -392,6 +392,20 @@ export class CollectorEngine {
     }
   }
 
+  // ---- 归档与执行记录（给界面用） -------------------------------------------
+
+  hasSource(sourceId: string): boolean {
+    return this.runtime.settings().sources.some(source => source.id === sourceId)
+  }
+
+  async archives(limit = 20): Promise<Awaited<ReturnType<ArchiveService['list']>>> {
+    return await this.archive.list(limit)
+  }
+
+  async executions(limit = 20): Promise<ExecutionRecord[]> {
+    return await this.store.listExecutions(limit)
+  }
+
   // ---- 状态 ---------------------------------------------------------------
 
   async status(): Promise<StatusReport> {

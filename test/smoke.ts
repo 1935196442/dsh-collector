@@ -8,6 +8,7 @@ import { CollectorEngine, type CollectorSettings } from '../src/core/collector.t
 import { validateFact } from '../src/core/quality.ts'
 import { FileStore } from '../src/core/store.ts'
 import { normalizeFact } from '../src/core/parse.ts'
+import { createCollectorRpc } from '../src/ui/rpc.ts'
 
 const dataDir = await mkdtemp(join(tmpdir(), 'dsh-collector-'))
 const logs: string[] = []
@@ -117,6 +118,39 @@ try {
   const selfcheck = await engine.selfcheck('quick')
   assert.equal(selfcheck.ok, true)
   ok('自检：快速自检通过')
+
+  const rpc = createCollectorRpc({
+    engine: async () => engine,
+    version: 'test',
+    logger: { warn: () => {} },
+  })
+  const overview = await rpc('overview', {}, undefined, { principal: { kind: 'owner' } }) as {
+    ok: boolean
+    value: { status: { storage: { facts: number } }; archives: unknown[]; ui: { version: string } }
+  }
+  assert.equal(overview.ok, true)
+  assert.equal(overview.value.status.storage.facts, 8)
+  assert.equal(overview.value.archives.length, 1)
+  assert.equal(overview.value.ui.version, 'test')
+  ok('采集台 RPC：overview 返回状态、归档与版本')
+
+  const forbidden = await rpc('overview', {}, undefined, { principal: { kind: 'guest' } }) as { ok: boolean; error: { code: string } }
+  assert.equal(forbidden.ok, false)
+  assert.equal(forbidden.error.code, 'collector/forbidden')
+  ok('采集台 RPC：非 owner 被拒绝')
+
+  const unknown = await rpc('drop', {}, undefined, undefined) as { ok: boolean; error: { code: string } }
+  assert.equal(unknown.error.code, 'collector/unknown-endpoint')
+  ok('采集台 RPC：未知接口返回明确错误')
+
+  const runViaRpc = await rpc('run', { days: 1 }, undefined, { principal: { kind: 'owner' } }) as {
+    ok: boolean
+    value: { status: string; counts: { written: number } }
+  }
+  assert.equal(runViaRpc.ok, true)
+  assert.equal(runViaRpc.value.status, 'success')
+  assert.equal(runViaRpc.value.counts.written, 0)
+  ok('采集台 RPC：run 走同一引擎且保持幂等')
 
   console.log(`\n${passed} checks passed. data dir: ${dataDir}`)
 } finally {

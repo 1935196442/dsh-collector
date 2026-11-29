@@ -12,8 +12,10 @@ import z from '@deepseek-ai/schemastery'
 import {
   CollectorEngine, type CollectorSettings, type CredentialStatus, type Logger,
 } from './core/collector.ts'
+import { PLUGIN_VERSION } from './core/contract.ts'
 import { errorMessage } from './core/util.ts'
 import { registerCollectorTools } from './tools.ts'
+import { createCollectorRpc } from './ui/rpc.ts'
 import type { SourceConfig, SourceKind } from './sources/types.ts'
 import type { Category } from './core/contract.ts'
 
@@ -175,7 +177,9 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     if (timer) clearTimeout(timer)
   }, 'collector: lifetime')
 
-  const init = CollectorEngine.create(runtime).then((engine) => {
+  const engineReady = CollectorEngine.create(runtime)
+
+  engineReady.then((engine) => {
     if (disposed) {
       engine.dispose()
       return
@@ -191,6 +195,36 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   }).catch((error: unknown) => {
     logger.error(`[collector] 初始化失败：${errorMessage(error)}`)
   })
+
+  registerUiRpc(ctx, engineReady)
+
+  function registerUiRpc(target: Context, ready: Promise<CollectorEngine>): void {
+    target.inject(['connection'], (connectionCtx) => {
+      const connection = (connectionCtx as unknown as {
+        connection?: {
+          register?: (ctx: unknown, channel: string, handler: unknown) => unknown
+          rpc?: { handle?: (channel: string, handler: unknown) => unknown }
+        }
+      }).connection
+      if (!connection) {
+        logger.warn('[collector] 未找到 connection 服务，采集台不可用')
+        return
+      }
+      const handler = createCollectorRpc({ engine: () => ready, version: PLUGIN_VERSION, logger })
+      connectionCtx.effect(() => {
+        if (typeof connection.register === 'function') {
+          const disposer = connection.register(connectionCtx, '/collector', handler)
+          return typeof disposer === 'function' ? disposer as () => void : () => {}
+        }
+        if (typeof connection.rpc?.handle === 'function') {
+          const disposer = connection.rpc.handle('/collector', handler)
+          return typeof disposer === 'function' ? disposer as () => void : () => {}
+        }
+        logger.warn('[collector] connection 未提供 RPC 注册接口，采集台不可用')
+        return () => {}
+      }, 'collector: ui rpc')
+    })
+  }
 
   function startScheduler(engine: CollectorEngine): void {
     const scheduleNext = (): void => {
@@ -229,8 +263,6 @@ export function apply(ctx: Context, config: CollectorConfig): void {
       }
     }, 'collector: scheduler')
   }
-
-  void init
 }
 
 export { CollectorEngine } from './core/collector.ts'
