@@ -112,12 +112,23 @@ function settingsOf(config: CollectorConfig): CollectorSettings {
   }
 }
 
+/** 按名字取服务，不经过 ctx 的属性代理，因此不要求 inject 声明。 */
+function serviceOf<T>(ctx: Context, name: string): T | undefined {
+  const get = (ctx as unknown as { get?: (key: string) => unknown }).get
+  if (typeof get !== 'function') return undefined
+  try {
+    return ((get.call(ctx, name) as T | undefined) ?? undefined)
+  } catch {
+    return undefined
+  }
+}
+
 function loggerOf(ctx: Context): Logger {
   const emit = (level: 'debug' | 'info' | 'warn' | 'error') => (message: string, ...args: unknown[]) => {
     const text = args.length > 0
       ? `${message} ${args.map(item => typeof item === 'string' ? item : JSON.stringify(item)).join(' ')}`
       : message
-    const channel = (ctx as unknown as { logger?: Record<string, (msg: string) => void> }).logger
+    const channel = serviceOf<Record<string, (msg: string) => void>>(ctx, 'logger')
     if (channel && typeof channel[level] === 'function') channel[level](text)
   }
   return { debug: emit('debug'), info: emit('info'), warn: emit('warn'), error: emit('error') }
@@ -136,10 +147,12 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   let timer: ReturnType<typeof setTimeout> | undefined
   let running = false
 
-  const credentials = (ctx as unknown as { credentials?: CredentialsLike }).credentials
+  // 凭据服务不一定存在，也可能未被 inject；用 ctx.get 读取，避免触发 cordis 的 inject 校验。
+  const credentialsOf = (): CredentialsLike | undefined => serviceOf<CredentialsLike>(ctx, 'credentials')
 
   const resolveSecret = async (ref: string): Promise<string | undefined> => {
     try {
+      const credentials = credentialsOf()
       if (credentials) {
         const hit = await credentials.resolve(ref)
         if (hit?.value) return hit.value
@@ -152,6 +165,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
 
   const describeSecret = async (ref: string): Promise<CredentialStatus> => {
     try {
+      const credentials = credentialsOf()
       if (credentials?.describe) return await credentials.describe(ref)
       if (credentials) {
         const hit = await credentials.resolve(ref)
