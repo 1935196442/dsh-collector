@@ -21,7 +21,8 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node build.mjs --test && node test/smoke.mjs && node test/ui-render.mjs"
+    "test": "node build.mjs --test && node test/smoke.mjs && node test/ui-render.mjs",
+    "preview": "node build.mjs && node scripts/preview.mjs"
   },
   "keywords": [
     "dsh",
@@ -57,6 +58,7 @@
     "@types/node": "^26.6.11",
     "esbuild": "^0.25.10",
     "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "react-test-renderer": "^18.3.1",
     "typescript": "^7.0.2"
   }

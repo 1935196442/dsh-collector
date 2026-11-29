@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>采集台 · 静态预览</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0;
+    background: #16171a;
+    color: #e6e7ea;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .preview-note {
+    position: sticky; top: 0; z-index: 9;
+    padding: 8px 16px; font-size: 12px;
+    background: rgba(91,140,255,.16); color: #a9c1ff;
+    border-bottom: 1px solid rgba(91,140,255,.3);
+  }
+  
+.dcx-page {
+  --dcx-line: rgba(127,127,137,.22);
+  --dcx-soft: rgba(127,127,137,.07);
+  --dcx-strong: rgba(127,127,137,.14);
+  --dcx-ok: #40b47a;
+  --dcx-warn: #d59a35;
+  --dcx-bad: #e05b5b;
+  --dcx-accent: #5b8cff;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-height: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: calc(var(--dsh-frame-top-clearance, 0px) + 24px) 28px 48px;
+  max-width: 1240px;
+  margin: 0 auto;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.dcx-page *, .dcx-page *::before, .dcx-page *::after { box-sizing: border-box; }
+.dcx-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+.dcx-hero-text { display: flex; flex-direction: column; gap: 4px; min-width: 240px; }
+.dcx-eyebrow { font-size: 11px; letter-spacing: .18em; opacity: .45; font-weight: 600; }
+.dcx-title { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 650; letter-spacing: -.01em; }
+.dcx-sub { margin: 2px 0 0; font-size: 13px; opacity: .6; }
+.dcx-hero-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dcx-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--dcx-line); background: var(--dcx-soft); }
+.dcx-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .8; }
+.dcx-chip-on { color: var(--dcx-ok); }
+.dcx-chip-off { color: var(--dcx-warn); }
+.dcx-days { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .8; }
+.dcx-days input { width: 56px; padding: 4px 6px; border-radius: 7px; border: 1px solid var(--dcx-line); background: transparent; color: inherit; font: inherit; }
+.dcx-btn { padding: 7px 14px; border-radius: 9px; border: 1px solid var(--dcx-line); background: transparent; color: inherit; font: inherit; cursor: pointer; transition: background .12s ease, border-color .12s ease; }
+.dcx-btn:hover:not(:disabled) { background: var(--dcx-soft); }
+.dcx-btn:disabled { opacity: .45; cursor: default; }
+.dcx-btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
+.dcx-btn-primary { background: var(--dcx-accent); border-color: var(--dcx-accent); color: #fff; }
+.dcx-btn-primary:hover:not(:disabled) { background: #4a7bf0; }
+.dcx-banner { margin: 0; padding: 9px 12px; border-radius: 10px; font-size: 13px; }
+.dcx-banner-bad { background: rgba(224,91,91,.12); color: var(--dcx-bad); }
+.dcx-banner-ok { background: rgba(64,180,122,.12); color: var(--dcx-ok); }
+.dcx-banner-hint { background: var(--dcx-soft); opacity: .8; }
+.dcx-muted { font-size: 12px; opacity: .55; }
+.dcx-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.dcx-kpi { display: flex; flex-direction: column; gap: 2px; padding: 14px 16px; border: 1px solid var(--dcx-line); border-radius: 14px; background: var(--dcx-soft); }
+.dcx-kpi-label { font-size: 12px; opacity: .55; }
+.dcx-kpi-value { font-size: 24px; line-height: 1.2; font-weight: 620; letter-spacing: -.02em; }
+.dcx-kpi-value em { font-style: normal; font-size: 13px; opacity: .45; font-weight: 500; }
+.dcx-kpi-small { font-size: 16px; padding: 4px 0; }
+.dcx-kpi-foot { font-size: 11px; opacity: .5; }
+.dcx-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(260px, 1fr); gap: 12px; align-items: start; }
+.dcx-card { display: flex; flex-direction: column; gap: 10px; padding: 16px 16px 14px; border: 1px solid var(--dcx-line); border-radius: 14px; background: rgba(127,127,137,.03); }
+.dcx-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dcx-card-head h2 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: .01em; opacity: .75; }
+.dcx-table { display: flex; flex-direction: column; }
+.dcx-row { display: grid; grid-template-columns: minmax(160px, 1.6fr) minmax(90px, .8fr) minmax(100px, .8fr) minmax(120px, 1fr) auto; gap: 10px; align-items: center; padding: 10px 4px; border-top: 1px solid var(--dcx-line); }
+.dcx-row:first-child { border-top: 0; }
+.dcx-row-head { padding: 4px 4px 6px; border-top: 0; border-bottom: 1px solid var(--dcx-line); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--dcx-muted); }
+.dcx-row-head .dcx-cell { font-weight: 500; }
+.dcx-cell { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.dcx-cell-name { gap: 2px; }
+.dcx-cell-action { align-items: flex-end; }
+.dcx-name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dcx-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; opacity: .58; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dcx-strong { opacity: .85; }
+.dcx-hintline { font-size: 11px; color: var(--dcx-warn); opacity: .9; }
+.dcx-hintline-bad { color: var(--dcx-bad); }
+.dcx-tag { align-self: flex-start; padding: 1px 7px; border-radius: 5px; background: var(--dcx-strong); font-size: 11px; }
+.dcx-badge { align-self: flex-start; padding: 1px 8px; border-radius: 999px; font-size: 11px; border: 1px solid transparent; }
+.dcx-ok { color: var(--dcx-ok); background: rgba(64,180,122,.12); border-color: rgba(64,180,122,.35); }
+.dcx-warn { color: var(--dcx-warn); background: rgba(213,154,53,.12); border-color: rgba(213,154,53,.35); }
+.dcx-bad { color: var(--dcx-bad); background: rgba(224,91,91,.12); border-color: rgba(224,91,91,.35); }
+.dcx-muted.dcx-badge, .dcx-badge.dcx-muted { color: inherit; background: var(--dcx-soft); border-color: var(--dcx-line); opacity: .7; }
+.dcx-list { display: flex; flex-direction: column; }
+.dcx-list-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 2px; border-top: 1px solid var(--dcx-line); }
+.dcx-list-row:first-child { border-top: 0; }
+.dcx-list-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.dcx-list-title { font-size: 12px; font-weight: 550; }
+.dcx-list-meta { display: flex; gap: 8px; flex-wrap: wrap; }
+.dcx-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: currentColor; }
+.dcx-dot.dcx-accent { color: var(--dcx-accent); }
+.dcx-inline-actions { display: flex; gap: 8px; }
+.dcx-checks { display: flex; flex-direction: column; }
+.dcx-check { display: grid; grid-template-columns: 56px 150px minmax(0, 1fr); gap: 10px; align-items: center; padding: 6px 2px; border-top: 1px solid var(--dcx-line); font-size: 12px; }
+.dcx-check:first-child { border-top: 0; }
+.dcx-check-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opacity: .55; font-size: 11px; }
+.dcx-check-detail { opacity: .75; overflow-wrap: anywhere; }
+.dcx-foot { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 11px; opacity: .55; padding-top: 4px; }
+.dcx-foot code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; opacity: .9; }
+.dcx-foot-hint { flex-basis: 100%; opacity: .8; }
+@media (max-width: 980px) {
+  .dcx-page { padding-left: 18px; padding-right: 18px; }
+  .dcx-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dcx-grid { grid-template-columns: minmax(0, 1fr); }
+  .dcx-row { grid-template-columns: minmax(150px, 1.6fr) minmax(90px, .9fr) minmax(90px, .9fr); }
+  .dcx-row .dcx-cell:nth-child(4), .dcx-row .dcx-cell:nth-child(5) { display: none; }
+  .dcx-row-head { display: none; }
+  .dcx-check { grid-template-columns: 56px minmax(0, 1fr); }
+  .dcx-check-detail { grid-column: 1 / -1; }
+}
+
+</style>
+</head>
+<body>
+  <div class="preview-note">静态预览 · 示例数据 · 实际界面在 DSH 左侧栏「采集台」，数据由 Host RPC 实时提供</div>
+  <div class="dcx-page"><header class="dcx-hero"><div class="dcx-hero-text"><span class="dcx-eyebrow">COLLECTOR</span><h1 class="dcx-title">采集台</h1><p class="dcx-sub">来源健康、执行记录与归档，在这里观察并触发采集。</p></div><div class="dcx-hero-actions"><span class="dcx-chip dcx-chip-on">采集已启用</span><label class="dcx-days"><span>回补天数</span><input type="number" min="1" max="365" value="1"/></label><button class="dcx-btn" type="button">刷新</button><button class="dcx-btn dcx-btn-primary" type="button">立即采集</button></div></header><section class="dcx-kpis"><div class="dcx-kpi"><span class="dcx-kpi-label">来源</span><strong class="dcx-kpi-value">1<em>/3</em></strong><span class="dcx-kpi-foot">2 启用</span></div><div class="dcx-kpi"><span class="dcx-kpi-label">事实</span><strong class="dcx-kpi-value">1264</strong><span class="dcx-kpi-foot">1311 个修订</span></div><div class="dcx-kpi"><span class="dcx-kpi-label">归档</span><strong class="dcx-kpi-value">18</strong><span class="dcx-kpi-foot">7.0 MB</span></div><div class="dcx-kpi"><span class="dcx-kpi-label">上次执行</span><strong class="dcx-kpi-value dcx-kpi-small">部分成功</strong><span class="dcx-kpi-foot">2026-11-29 11:00</span></div></section><div class="dcx-grid"><section class="dcx-card dcx-card-wide"><div class="dcx-card-head"><h2>来源</h2><span class="dcx-muted">每 30 分钟</span></div><div class="dcx-table"><div class="dcx-row dcx-row-head"><div class="dcx-cell">名称</div><div class="dcx-cell">类别</div><div class="dcx-cell">状态</div><div class="dcx-cell">最新数据</div><div class="dcx-cell dcx-cell-action">操作</div></div><div class="dcx-row"><div class="dcx-cell dcx-cell-name"><span class="dcx-name">内置演示行情</span><span class="dcx-mono">demo-market</span></div><div class="dcx-cell"><span class="dcx-tag">行情</span><span class="dcx-mono">demo</span></div><div class="dcx-cell"><span class="dcx-badge dcx-ok">正常</span><span class="dcx-mono">—</span></div><div class="dcx-cell"><span class="dcx-mono">2026-11-28 14:00</span><span class="dcx-mono">38 分钟前</span></div><div class="dcx-cell dcx-cell-action"><button class="dcx-btn dcx-btn-sm" type="button">采集</button></div></div><div class="dcx-row"><div class="dcx-cell dcx-cell-name"><span class="dcx-name">公告订阅</span><span class="dcx-mono">news-feed</span><span class="dcx-hintline">最新数据距今 275 分钟，超过预期节奏 60 分钟的 3 倍，可能存在缺口或来源延迟</span><span class="dcx-hintline dcx-hintline-bad">TIMEOUT · 请求超时（10000ms）</span></div><div class="dcx-cell"><span class="dcx-tag">新闻</span><span class="dcx-mono">http-json</span></div><div class="dcx-cell"><span class="dcx-badge dcx-warn">波动</span><span class="dcx-mono">1 次失败</span></div><div class="dcx-cell"><span class="dcx-mono">2026-11-28 10:10</span><span class="dcx-mono">275 分钟前</span></div><div class="dcx-cell dcx-cell-action"><button class="dcx-btn dcx-btn-sm" type="button">采集</button></div></div><div class="dcx-row"><div class="dcx-cell dcx-cell-name"><span class="dcx-name">宏观指标</span><span class="dcx-mono">macro-cn</span></div><div class="dcx-cell"><span class="dcx-tag">宏观</span><span class="dcx-mono">http-json</span></div><div class="dcx-cell"><span class="dcx-badge dcx-muted">已暂停</span><span class="dcx-mono">—</span></div><div class="dcx-cell"><span class="dcx-mono">—</span><span class="dcx-mono"></span></div><div class="dcx-cell dcx-cell-action"><button class="dcx-btn dcx-btn-sm" type="button" disabled="">采集</button></div></div></div></section><section class="dcx-card"><div class="dcx-card-head"><h2>最近执行</h2></div><div class="dcx-list"><div class="dcx-list-row"><div class="dcx-list-main"><span class="dcx-dot dcx-warn"></span><span class="dcx-list-title">定时 · 部分成功</span><span class="dcx-mono">2026-11-29 11:00</span></div><div class="dcx-list-meta"><span class="dcx-mono">写入 24</span><span class="dcx-mono">拒绝 1</span></div><span class="dcx-hintline dcx-hintline-bad">请求超时（10000ms）</span></div><div class="dcx-list-row"><div class="dcx-list-main"><span class="dcx-dot dcx-ok"></span><span class="dcx-list-title">手动 · 成功</span><span class="dcx-mono">2026-11-29 10:30</span></div><div class="dcx-list-meta"><span class="dcx-mono">写入 12</span><span class="dcx-mono">拒绝 0</span></div></div><div class="dcx-list-row"><div class="dcx-list-main"><span class="dcx-dot dcx-ok"></span><span class="dcx-list-title">重放 · 成功</span><span class="dcx-mono">2026-11-29 10:00</span></div><div class="dcx-list-meta"><span class="dcx-mono">写入 0</span><span class="dcx-mono">拒绝 0</span></div></div></div></section></div><section class="dcx-card"><div class="dcx-card-head"><h2>归档</h2><span class="dcx-muted">3</span></div><div class="dcx-list"><div class="dcx-list-row"><div class="dcx-list-main"><span class="dcx-mono dcx-strong">demo-market/2026-1…5b70a1c9</span><span class="dcx-tag">demo-market</span><span class="dcx-mono">2026-11-28 14:05</span><span class="dcx-mono">2.0 MB</span></div><button class="dcx-btn dcx-btn-sm" type="button">重放</button></div><div class="dcx-list-row"><div class="dcx-list-main"><span class="dcx-mono dcx-strong">news-feed/2026-11-…d15f38de</span><span class="dcx-tag">news-feed</span><span class="dcx-mono">2026-11-28 10:15</span><span class="dcx-mono">94 KB</span></div><button class="dcx-btn dcx-btn-sm" type="button">重放</button></div><div class="dcx-list-row"><div class="dcx-list-main"><span class="dcx-mono dcx-strong">demo-market/2026-1…b8c2d5e6</span><span class="dcx-tag">demo-market</span><span class="dcx-mono">2026-11-28 13:05</span><span class="dcx-mono">2.0 MB</span></div><button class="dcx-btn dcx-btn-sm" type="button">重放</button></div></div></section><section class="dcx-card"><div class="dcx-card-head"><h2>自检</h2><div class="dcx-inline-actions"><button class="dcx-btn dcx-btn-sm" type="button">快速自检</button><button class="dcx-btn dcx-btn-sm" type="button">连通性自检</button></div></div></section><footer class="dcx-foot"><span>数据目录 <code>C:/Users/demo/.dsh/collector</code></span><span>数据契约 <code>collector.fact/v1</code></span><span>版本 <code>1.0.0</code></span><span class="dcx-foot-hint">运行参数在“插件 → 采集插件 → 配置”里修改；这里只做观察与触发。</span></footer></div>
+</body>
+</html>

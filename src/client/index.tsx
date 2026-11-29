@@ -30,9 +30,10 @@ interface ClientCtx {
 export const name = 'dsh-collector-client'
 export const inject = ['slots', 'locale', 'connection']
 
-// 供渲染冒烟测试直接挂载；正式使用仍由 slot 渲染器调用。
-export { CollectorDashboard } from './dashboard.tsx'
-export { ConfigCard } from './config-card.tsx'
+// 供渲染冒烟与静态预览直接挂载；正式使用仍由 slot 渲染器调用。
+export { CollectorDashboard, DASHBOARD_CSS } from './dashboard.tsx'
+export { ConfigCard, CONFIG_CSS } from './config-card.tsx'
+export { zh, en } from './locales.ts'
 
 export function apply(ctx: ClientCtx): void {
   const locale = ctx.locale

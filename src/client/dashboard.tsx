@@ -80,6 +80,8 @@ interface SelfcheckReport {
 export interface DashboardProps {
   rpc?: Rpc
   t?: Translate
+  /** 预览/测试用：预置一份快照，避免首帧只有加载态。 */
+  initial?: Overview
 }
 
 const CATEGORY: Record<string, string> = {
@@ -146,10 +148,10 @@ export function CollectorDashboard(props: DashboardProps) {
   const t = props.t ?? getTranslate()
   const rpc = props.rpc
 
-  const [data, setData] = useState<Overview | null>(null)
+  const [data, setData] = useState<Overview | null>(props.initial ?? null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(!props.initial)
   const [busy, setBusy] = useState<string | null>(null)
   const [days, setDays] = useState(1)
   const [checks, setChecks] = useState<SelfcheckReport | null>(null)
@@ -292,12 +294,12 @@ export function CollectorDashboard(props: DashboardProps) {
             <div className="dcx-kpi">
               <span className="dcx-kpi-label">{t('kpi.sources')}</span>
               <strong className="dcx-kpi-value">{healthy}<em>/{sources.length}</em></strong>
-              <span className="dcx-kpi-foot">{enabledSources} 启用</span>
+              <span className="dcx-kpi-foot">{t('dash.enabledCount', { n: enabledSources })}</span>
             </div>
             <div className="dcx-kpi">
               <span className="dcx-kpi-label">{t('kpi.facts')}</span>
               <strong className="dcx-kpi-value">{status.storage.facts}</strong>
-              <span className="dcx-kpi-foot">{status.storage.revisions} 个修订</span>
+              <span className="dcx-kpi-foot">{t('kpi.revisionsValue', { n: status.storage.revisions })}</span>
             </div>
             <div className="dcx-kpi">
               <span className="dcx-kpi-label">{t('kpi.archive')}</span>
@@ -317,10 +319,19 @@ export function CollectorDashboard(props: DashboardProps) {
             <section className="dcx-card dcx-card-wide">
               <div className="dcx-card-head">
                 <h2>{t('kpi.sources')}</h2>
-                <span className="dcx-muted">{status.intervalMinutes > 0 ? `每 ${status.intervalMinutes} 分钟` : '仅手动'}</span>
+                <span className="dcx-muted">{status.intervalMinutes > 0 ? t('dash.everyMinutes', { n: status.intervalMinutes }) : t('dash.manualOnly')}</span>
               </div>
               {sources.length === 0 && <p className="dcx-muted">{t('sources.none')}</p>}
               <div className="dcx-table">
+                {sources.length > 0 && (
+                  <div className="dcx-row dcx-row-head">
+                    <div className="dcx-cell">{t('col.source')}</div>
+                    <div className="dcx-cell">{t('col.category')}</div>
+                    <div className="dcx-cell">{t('col.health')}</div>
+                    <div className="dcx-cell">{t('col.latest')}</div>
+                    <div className="dcx-cell dcx-cell-action">{t('col.action')}</div>
+                  </div>
+                )}
                 {sources.map(source => (
                   <div className="dcx-row" key={source.sourceId}>
                     <div className="dcx-cell dcx-cell-name">
@@ -340,13 +351,13 @@ export function CollectorDashboard(props: DashboardProps) {
                     <div className="dcx-cell">
                       <span className={`dcx-badge dcx-${HEALTH_TONE[source.health]}`}>{t(`health.${source.health}`)}</span>
                       <span className="dcx-mono">
-                        {source.consecutiveFailures > 0 ? `${source.consecutiveFailures} 次失败` : '—'}
+                        {source.consecutiveFailures > 0 ? t('dash.failures', { n: source.consecutiveFailures }) : t('dash.empty')}
                       </span>
                     </div>
                     <div className="dcx-cell">
                       <span className="dcx-mono">{fmtTime(source.latestObservedAt)}</span>
                       <span className="dcx-mono">
-                        {source.latestAgeMinutes === undefined ? '' : `${source.latestAgeMinutes} 分钟前`}
+                        {source.latestAgeMinutes === undefined ? '' : t('dash.minutesAgo', { n: source.latestAgeMinutes })}
                       </span>
                     </div>
                     <div className="dcx-cell dcx-cell-action">
@@ -519,6 +530,8 @@ export const DASHBOARD_CSS = `
 .dcx-table { display: flex; flex-direction: column; }
 .dcx-row { display: grid; grid-template-columns: minmax(160px, 1.6fr) minmax(90px, .8fr) minmax(100px, .8fr) minmax(120px, 1fr) auto; gap: 10px; align-items: center; padding: 10px 4px; border-top: 1px solid var(--dcx-line); }
 .dcx-row:first-child { border-top: 0; }
+.dcx-row-head { padding: 4px 4px 6px; border-top: 0; border-bottom: 1px solid var(--dcx-line); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--dcx-muted); }
+.dcx-row-head .dcx-cell { font-weight: 500; }
 .dcx-cell { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .dcx-cell-name { gap: 2px; }
 .dcx-cell-action { align-items: flex-end; }
@@ -556,6 +569,7 @@ export const DASHBOARD_CSS = `
   .dcx-grid { grid-template-columns: minmax(0, 1fr); }
   .dcx-row { grid-template-columns: minmax(150px, 1.6fr) minmax(90px, .9fr) minmax(90px, .9fr); }
   .dcx-row .dcx-cell:nth-child(4), .dcx-row .dcx-cell:nth-child(5) { display: none; }
+  .dcx-row-head { display: none; }
   .dcx-check { grid-template-columns: 56px minmax(0, 1fr); }
   .dcx-check-detail { grid-column: 1 / -1; }
 }

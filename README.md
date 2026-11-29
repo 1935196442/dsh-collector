@@ -77,6 +77,8 @@ rules:
 
 数据只走 Host 注册在 DSH connection 上的 `/collector` RPC，且只接受 owner Peer；页面不发外部网络请求、不读文件、不接触密钥。
 
+不重启 DSH 也能先看版式：`npm run preview` 用构建产物里的真实组件加示例数据渲染出 `docs/preview-collector.html`，截图见 `docs/preview-collector.png`。预览只是渲染结果，按钮不发请求。
+
 ## 工具
 
 - `collector_run`：参数 `source?`、`from?`、`to?`、`maxItems?`，返回执行 id、状态、计数与每个来源的错误。
