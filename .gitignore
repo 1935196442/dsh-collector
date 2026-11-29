@@ -1,0 +1,5 @@
+node_modules/
+test/smoke.mjs
+*.log
+.env
+.DS_Store

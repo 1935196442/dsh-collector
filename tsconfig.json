@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "types": ["node"],
+    "paths": {
+      "@deepseek-ai/cordis": ["D:/Program Files/deepseek harness/resources/app/dsh/node_modules/@deepseek-ai/cordis"]
+    }
+  },
+  "include": [
+    "src/types/**/*.d.ts",
+    "src/index.ts",
+    "src/tools.ts",
+    "src/core/**/*.ts",
+    "src/sources/**/*.ts"
+  ]
+}

@@ -1,0 +1,237 @@
+/**
+ * 采集插件 Host 半侧入口。
+ *
+ * 只做接入与装配：声明 Config、创建引擎、注册工具、托管调度器与清理。
+ * 采集业务在 core/ 与 sources/ 中，不依赖其它业务插件，也不调用 LLM。
+ */
+
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { Context, Volatile } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import {
+  CollectorEngine, type CollectorSettings, type CredentialStatus, type Logger,
+} from './core/collector.ts'
+import { errorMessage } from './core/util.ts'
+import { registerCollectorTools } from './tools.ts'
+import type { SourceConfig, SourceKind } from './sources/types.ts'
+import type { Category } from './core/contract.ts'
+
+export const name = 'dsh-collector'
+export const inject = ['tools']
+
+type VolatileLike<T> = Volatile<T> | T
+
+export interface CollectorConfig {
+  enabled: VolatileLike<boolean>
+  intervalMinutes: VolatileLike<number>
+  defaultTimeoutMs: VolatileLike<number>
+  maxConcurrency: VolatileLike<number>
+  retryLimit: VolatileLike<number>
+  maxBackfillDays: VolatileLike<number>
+  archiveRetentionDays: VolatileLike<number>
+  dataDir?: string
+  sources: VolatileLike<SourceConfig[]>
+}
+
+export const Config = z.object({
+  enabled: z.boolean().default(false).volatile(),
+  intervalMinutes: z.number().step(1).min(0).max(1440).default(0).volatile(),
+  defaultTimeoutMs: z.number().step(500).min(1000).max(120000).default(10000).volatile(),
+  maxConcurrency: z.number().step(1).min(1).max(8).default(2).volatile(),
+  retryLimit: z.number().step(1).min(0).max(5).default(2).volatile(),
+  maxBackfillDays: z.number().step(1).min(1).max(365).default(7).volatile(),
+  archiveRetentionDays: z.number().step(1).min(1).max(3650).default(90).volatile(),
+  dataDir: z.string().description('数据目录；省略时用 $DSH_HOME/collector'),
+  sources: z.array(z.object({
+    id: z.string().required(),
+    label: z.string().required(),
+    kind: z.string().required(),
+    category: z.string().required(),
+    enabled: z.boolean().default(false),
+    expectedIntervalMinutes: z.number(),
+    credentialRef: z.string(),
+    endpoint: z.string(),
+    rules: z.array(z.object({
+      id: z.string().required(),
+      kind: z.string().required(),
+      field: z.string(),
+      min: z.number(),
+      max: z.number(),
+      maxJumpPct: z.number(),
+    })),
+  })).default([{
+    id: 'demo-market',
+    label: '内置演示行情',
+    kind: 'demo',
+    category: 'market',
+    enabled: false,
+    expectedIntervalMinutes: 60,
+    rules: [
+      { id: 'close-must-be-positive', kind: 'range', field: 'close', min: 0.000001 },
+      { id: 'close-jump-guard', kind: 'jump', field: 'close', maxJumpPct: 20 },
+    ],
+  }]).volatile(),
+})
+
+function read<T>(value: VolatileLike<T>, fallback: T): T {
+  if (value && typeof (value as Volatile<T>).get === 'function') return (value as Volatile<T>).get() as T
+  return (value as T) ?? fallback
+}
+
+function resolveDataDir(config: CollectorConfig): string {
+  if (config.dataDir && config.dataDir.trim() !== '') return config.dataDir
+  const home = process.env.DSH_HOME && process.env.DSH_HOME.trim() !== ''
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  return join(home, 'collector')
+}
+
+function normalizeSources(value: SourceConfig[]): SourceConfig[] {
+  return (Array.isArray(value) ? value : []).map(source => ({
+    ...source,
+    kind: source.kind as SourceKind,
+    category: source.category as Category,
+    enabled: source.enabled === true,
+    rules: Array.isArray(source.rules) ? source.rules : [],
+  }))
+}
+
+function settingsOf(config: CollectorConfig): CollectorSettings {
+  return {
+    enabled: read(config.enabled, false),
+    intervalMinutes: read(config.intervalMinutes, 0),
+    defaultTimeoutMs: read(config.defaultTimeoutMs, 10000),
+    maxConcurrency: read(config.maxConcurrency, 2),
+    retryLimit: read(config.retryLimit, 2),
+    maxBackfillDays: read(config.maxBackfillDays, 7),
+    archiveRetentionDays: read(config.archiveRetentionDays, 90),
+    sources: normalizeSources(read(config.sources, [])),
+  }
+}
+
+function loggerOf(ctx: Context): Logger {
+  const emit = (level: 'debug' | 'info' | 'warn' | 'error') => (message: string, ...args: unknown[]) => {
+    const text = args.length > 0
+      ? `${message} ${args.map(item => typeof item === 'string' ? item : JSON.stringify(item)).join(' ')}`
+      : message
+    const channel = (ctx as unknown as { logger?: Record<string, (msg: string) => void> }).logger
+    if (channel && typeof channel[level] === 'function') channel[level](text)
+  }
+  return { debug: emit('debug'), info: emit('info'), warn: emit('warn'), error: emit('error') }
+}
+
+interface CredentialsLike {
+  resolve(ref: string): Promise<{ value?: string } | undefined>
+  describe?(ref: string): Promise<CredentialStatus>
+}
+
+export function apply(ctx: Context, config: CollectorConfig): void {
+  const logger = loggerOf(ctx)
+  const dataDir = resolveDataDir(config)
+  const controller = new AbortController()
+  let disposed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let running = false
+
+  const credentials = (ctx as unknown as { credentials?: CredentialsLike }).credentials
+
+  const resolveSecret = async (ref: string): Promise<string | undefined> => {
+    try {
+      if (credentials) {
+        const hit = await credentials.resolve(ref)
+        if (hit?.value) return hit.value
+      }
+    } catch (error) {
+      logger.warn(`[collector] 凭据 ${ref} 解析失败：${errorMessage(error)}`)
+    }
+    return process.env[ref]
+  }
+
+  const describeSecret = async (ref: string): Promise<CredentialStatus> => {
+    try {
+      if (credentials?.describe) return await credentials.describe(ref)
+      if (credentials) {
+        const hit = await credentials.resolve(ref)
+        return { configured: Boolean(hit?.value) }
+      }
+    } catch {
+      // 凭据服务不可用时只报告“未确认”，不阻断采集配置页。
+    }
+    return { configured: Boolean(process.env[ref]) }
+  }
+
+  const runtime = {
+    settings: () => settingsOf(config),
+    dataDir,
+    logger,
+    resolveSecret,
+    describeSecret,
+  }
+
+  ctx.effect(() => () => {
+    disposed = true
+    controller.abort()
+    if (timer) clearTimeout(timer)
+  }, 'collector: lifetime')
+
+  const init = CollectorEngine.create(runtime).then((engine) => {
+    if (disposed) {
+      engine.dispose()
+      return
+    }
+    const registry = (ctx as unknown as { tools?: { register(definition: unknown): unknown } }).tools
+    if (!registry) {
+      logger.error('[collector] 未找到 tools 服务，插件未完成装配')
+      return
+    }
+    registerCollectorTools(registry, engine)
+    startScheduler(engine)
+    logger.info(`[collector] 已就绪，数据目录 ${dataDir}`)
+  }).catch((error: unknown) => {
+    logger.error(`[collector] 初始化失败：${errorMessage(error)}`)
+  })
+
+  function startScheduler(engine: CollectorEngine): void {
+    const scheduleNext = (): void => {
+      if (disposed) return
+      const settings = settingsOf(config)
+      const minutes = settings.enabled && settings.intervalMinutes > 0 ? settings.intervalMinutes : 0
+      const delayMs = (minutes > 0 ? minutes : 15) * 60_000
+      timer = setTimeout(tick, delayMs)
+      timer.unref?.()
+    }
+    const tick = async (): Promise<void> => {
+      if (disposed) return
+      const settings = settingsOf(config)
+      if (!settings.enabled || settings.intervalMinutes <= 0) {
+        scheduleNext()
+        return
+      }
+      if (running) {
+        scheduleNext()
+        return
+      }
+      running = true
+      try {
+        await engine.collect({ trigger: 'schedule', signal: controller.signal })
+      } catch (error) {
+        logger.warn(`[collector] 定时采集失败：${errorMessage(error)}`)
+      } finally {
+        running = false
+        scheduleNext()
+      }
+    }
+    ctx.effect(() => {
+      scheduleNext()
+      return () => {
+        if (timer) clearTimeout(timer)
+      }
+    }, 'collector: scheduler')
+  }
+
+  void init
+}
+
+export { CollectorEngine } from './core/collector.ts'
+export { CONTRACT_VERSION, PARSER_VERSION, PLUGIN_VERSION } from './core/contract.ts'

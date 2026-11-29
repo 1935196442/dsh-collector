@@ -1,0 +1,125 @@
+/** 离线冒烟：不联网，验证采集、幂等、状态、重放、质量规则与修订语义。 */
+
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CollectorEngine, type CollectorSettings } from '../src/core/collector.ts'
+import { validateFact } from '../src/core/quality.ts'
+import { FileStore } from '../src/core/store.ts'
+import { normalizeFact } from '../src/core/parse.ts'
+
+const dataDir = await mkdtemp(join(tmpdir(), 'dsh-collector-'))
+const logs: string[] = []
+
+const settings = (): CollectorSettings => ({
+  enabled: true,
+  intervalMinutes: 0,
+  defaultTimeoutMs: 5000,
+  maxConcurrency: 2,
+  retryLimit: 0,
+  maxBackfillDays: 30,
+  archiveRetentionDays: 90,
+  sources: [{
+    id: 'demo-market',
+    label: '内置演示行情',
+    kind: 'demo',
+    category: 'market',
+    enabled: true,
+    expectedIntervalMinutes: 60,
+    rules: [
+      { id: 'close-must-be-positive', kind: 'range', field: 'close', min: 0.000001 },
+      { id: 'close-jump-guard', kind: 'jump', field: 'close', maxJumpPct: 20 },
+    ],
+  }],
+})
+
+const engine = await CollectorEngine.create({
+  settings,
+  dataDir,
+  logger: {
+    debug: () => {},
+    info: message => logs.push(message),
+    warn: message => logs.push(message),
+    error: message => logs.push(message),
+  },
+  resolveSecret: async () => undefined,
+})
+
+let passed = 0
+function ok(name: string): void {
+  passed += 1
+  console.log(`PASS ${name}`)
+}
+
+try {
+  const first = await engine.collect({ trigger: 'manual' })
+  assert.equal(first.status, 'success')
+  assert.equal(first.counts.written, 6)
+  assert.equal(first.counts.archived, 1)
+  ok('首次采集：6 条事实入库，1 个归档')
+
+  const second = await engine.collect({ trigger: 'manual' })
+  assert.equal(second.status, 'success')
+  assert.equal(second.counts.written, 0, '相同内容二次采集不应新增事实')
+  assert.equal(second.counts.archived, 1, '归档按内容寻址，重复请求仍复用同一归档')
+  ok('幂等：重复采集不新增事实')
+
+  const status = await engine.status()
+  assert.equal(status.sources[0]?.health, 'ok')
+  assert.equal(status.storage.facts, 6)
+  assert.equal(status.storage.revisions, 6)
+  assert.equal(status.storage.archiveFiles, 2, '一个 .gz 加一个 .meta.json')
+  ok('状态：来源健康、事实/修订/归档计数一致')
+
+  const archives = await engine.status().then(async () => {
+    const store = new FileStore({ root: dataDir })
+    return await store.listArchives(5)
+  })
+  assert.equal(archives.length, 1)
+  const replayed = await engine.replay(archives[0].archiveId)
+  assert.equal(replayed.status, 'success')
+  assert.equal(replayed.counts.written, 0)
+  ok('重放：同归档重放不产生新事实')
+
+  const rejected = validateFact(
+    { naturalKey: '{"k":1}', fields: { close: -1 } },
+    [{ id: 'close-must-be-positive', kind: 'range', field: 'close', min: 0.000001 }],
+  )
+  assert.equal(rejected.decision, 'reject')
+  ok('质量规则：明显违反数值约束被拒绝')
+
+  const suspicious = validateFact(
+    { naturalKey: '{"k":2}', fields: { close: 200 } },
+    [{ id: 'close-jump-guard', kind: 'jump', field: 'close', maxJumpPct: 20 }],
+    { close: 100 },
+  )
+  assert.equal(suspicious.decision, 'suspicious')
+  assert.deepEqual(suspicious.verdict.rules, ['close-jump-guard'])
+  ok('质量规则：跳变标记可疑但照常入库')
+
+  const store = new FileStore({ root: dataDir })
+  const input = normalizeFact(
+    { naturalKey: '{"source":"demo","symbol":"BTCUSDT","openTime":"2026-11-28T00:00:00.000Z"}', fields: { close: 100 } },
+    { sourceId: 'demo-market', category: 'market', collectedAt: new Date().toISOString(), archiveId: 'x' },
+  )
+  const r1 = await store.writeFact({ ...input, quality: { status: 'ok', rules: [] } })
+  const r2 = await store.writeFact({ ...input, quality: { status: 'ok', rules: [] } })
+  const r3 = await store.writeFact({
+    ...input,
+    fields: { close: 101 },
+    quality: { status: 'ok', rules: [] },
+  })
+  assert.deepEqual([r1.inserted, r2.inserted, r3.inserted], [true, false, true])
+  assert.deepEqual([r1.revision, r2.revision, r3.revision], [1, 1, 2])
+  ok('修订：内容相同复用 revision，内容变化追加新 revision')
+
+  const selfcheck = await engine.selfcheck('quick')
+  assert.equal(selfcheck.ok, true)
+  ok('自检：快速自检通过')
+
+  console.log(`\n${passed} checks passed. data dir: ${dataDir}`)
+} finally {
+  engine.dispose()
+  if (!process.env.KEEP_SMOKE_DIR) await rm(dataDir, { recursive: true, force: true })
+}
