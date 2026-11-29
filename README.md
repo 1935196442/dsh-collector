@@ -24,7 +24,8 @@
 ## 安装
 
 ```powershell
-dsh plugin --profile desktop add dsh-collector@file:D:/插件/dsh-采集插件
+dsh plugin --profile desktop add dsh-collector@file:<本项目所在目录>
+# 例如：dsh-collector@file:D:/path/to/dsh-collector
 ```
 
 重启 DSH，打开“插件 → 采集插件”，先启用采集、再按需打开数据源。默认只带一个“内置演示行情”来源（关闭状态），它读包内夹具，不发网络请求，适合验证全链路。

@@ -7,14 +7,79 @@
  */
 
 import { build } from 'esbuild'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(fileURLToPath(import.meta.url))
 const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
-const appNodeModules = process.env.DSH_APP_NODE_MODULES
-  ?? 'D:/Program Files/deepseek harness/resources/app/dsh/node_modules'
+
+/** DSH 安装目录名（随平台略有差异，逐一尝试）。 */
+const DSH_APP_DIRS = ['deepseek harness', 'DeepSeek Harness', 'deepseek-harness', 'DeepSeekHarness']
+
+async function exists(path) {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 定位 DSH 内置的 node_modules（提供 @deepseek-ai/* 运行时依赖）。
+ *
+ * 查找顺序：
+ *   1. 环境变量 DSH_APP_NODE_MODULES（显式指定，优先级最高）
+ *   2. $DSH_HOME/../resources/app/dsh/node_modules
+ *   3. 各盘符 Program Files / Program Files (x86) / LOCALAPPDATA 下的常见安装位置
+ *   4. 本仓库自己的 node_modules（若已 npm install 过 cordis）
+ *
+ * 全部失败时报错并提示用环境变量指定，不写死任何绝对路径。
+ */
+async function resolveAppNodeModules() {
+  const explicit = process.env.DSH_APP_NODE_MODULES
+  if (explicit && await exists(explicit)) return explicit
+
+  const candidates = []
+
+  const dshHome = process.env.DSH_HOME
+  if (dshHome) {
+    candidates.push(join(dshHome, '..', 'resources', 'app', 'dsh', 'node_modules'))
+  }
+
+  const windowsRoots = (process.env.DRIVE_ROOTS ?? 'C: D: E:')
+    .split(/\s+/)
+    .filter(Boolean)
+  const localAppData = process.env.LOCALAPPDATA
+  for (const drive of windowsRoots) {
+    for (const base of [`${drive}/Program Files`, `${drive}/Program Files (x86)`, `${drive}/`]) {
+      for (const dir of DSH_APP_DIRS) {
+        candidates.push(`${base}/${dir}/resources/app/dsh/node_modules`)
+      }
+    }
+  }
+  if (localAppData) {
+    for (const dir of DSH_APP_DIRS) {
+      candidates.push(join(localAppData, 'Programs', dir, 'resources', 'app', 'dsh', 'node_modules'))
+    }
+  }
+
+  candidates.push(join(root, 'node_modules'))
+
+  for (const candidate of candidates) {
+    if (await exists(join(candidate, '@deepseek-ai', 'cordis'))) return candidate
+  }
+
+  throw new Error(
+    '未能定位 DSH 的 node_modules（需要包含 @deepseek-ai/cordis）。\n'
+    + '请设置环境变量 DSH_APP_NODE_MODULES 指向它，例如：\n'
+    + '  set DSH_APP_NODE_MODULES=<DSH 安装目录>\\resources\\app\\dsh\\node_modules',
+  )
+}
+
+const appNodeModules = await resolveAppNodeModules()
+console.log(`使用 DSH 依赖目录：${appNodeModules}`)
 
 const shared = {
   bundle: true,

@@ -11,7 +11,7 @@
     "verbatimModuleSyntax": true,
     "types": ["node"],
     "paths": {
-      "@deepseek-ai/cordis": ["D:/Program Files/deepseek harness/resources/app/dsh/node_modules/@deepseek-ai/cordis"]
+      "@deepseek-ai/cordis": ["./node_modules/@deepseek-ai/cordis"]
     }
   },
   "include": [
