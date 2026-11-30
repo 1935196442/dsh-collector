@@ -3,7 +3,9 @@
 import type { CandidateFact, Category } from '../core/contract.ts'
 import type { QualityRule } from '../core/quality.ts'
 
-export type SourceKind = 'demo' | 'http-json'
+export type SourceKind =
+  | 'demo' | 'http-json'
+  | 'binance' | 'okx' | 'eastmoney' | 'em-news' | 'em-macro'
 
 export interface SourceConfig {
   id: string
@@ -15,6 +17,20 @@ export interface SourceConfig {
   credentialRef?: string
   /** http-json：允许 {from}/{to} 占位符的地址。 */
   endpoint?: string
+  /** binance 交易对，如 BTCUSDT；okx 实例，如 BTC-USDT。 */
+  symbol?: string
+  /** binance: 1h / 1d；okx: 1H / 1D。 */
+  interval?: string
+  /** eastmoney：市场.代码，如 1.000001（沪）/ 0.000001（深）。 */
+  secid?: string
+  /** eastmoney K 线周期：101 日线 / 60 小时线 / 1 分钟。 */
+  klt?: number
+  /** em-news：栏目号，如 344。 */
+  column?: string
+  /** em-macro：东财数据中心报表名，如 RPT_ECONOMY_CPI。 */
+  reportName?: string
+  /** 该来源最小请求间隔（毫秒），缺省由适配器给默认值。 */
+  minIntervalMs?: number
   rules?: QualityRule[]
 }
 
@@ -25,6 +41,13 @@ export interface FetchContext {
   retryLimit: number
   signal: AbortSignal
   resolveSecret: (ref: string) => Promise<string | undefined>
+}
+
+/** 解析上下文；from/to 仅在调用方需要窗口过滤时提供，纯函数不得联网或读文件。 */
+export interface ParseContext {
+  fetchedAt: string
+  from?: Date
+  to?: Date
 }
 
 export interface RawFetch {
@@ -38,6 +61,6 @@ export interface RawFetch {
 export interface SourceAdapter {
   readonly source: SourceConfig
   fetchRange(context: FetchContext): Promise<RawFetch>
-  parse(body: Buffer, context: { fetchedAt: string }): CandidateFact[]
+  parse(body: Buffer, context: ParseContext): CandidateFact[]
   probe?(context: FetchContext): Promise<{ ok: boolean; message?: string; status?: number }>
 }

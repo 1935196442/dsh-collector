@@ -1,0 +1,119 @@
+/**
+ * Binance 现货 K 线适配器（公开接口，无需密钥）。
+ * 请求只经 core/fetch.ts 的 fetchText；parse 为纯函数，可被归档重放复用。
+ */
+
+import type { CandidateFact } from '../core/contract.ts'
+import { fetchText } from '../core/fetch.ts'
+import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
+import type { FetchContext, ParseContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import { USER_AGENT, clampLimit, inWindow, isoFromMs, toNumber } from './shared.ts'
+
+const ENDPOINT = 'https://api.binance.com/api/v3/klines'
+const MAX_LIMIT = 500
+const DEFAULT_LIMIT = 100
+const DEFAULT_MIN_INTERVAL_MS = 1000
+
+/** 从交易对后缀推断计价币，如 BTCUSDT → USDT。 */
+function quoteAsset(symbol: string): string {
+  const upper = symbol.toUpperCase()
+  const known = ['USDT', 'USDC', 'FDUSD', 'BTC', 'ETH', 'BNB', 'EUR', 'TRY']
+  for (const candidate of known) {
+    if (upper.endsWith(candidate)) return candidate
+  }
+  return upper.slice(-4)
+}
+
+export function createBinanceAdapter(source: SourceConfig): SourceAdapter {
+  return {
+    source,
+    async fetchRange(context: FetchContext): Promise<RawFetch> {
+      if (context.signal.aborted) throw new Error('任务已取消')
+      const symbol = (source.symbol ?? 'BTCUSDT').toUpperCase()
+      const interval = source.interval ?? '1h'
+      const params = new URLSearchParams({
+        symbol,
+        interval,
+        startTime: String(context.from.getTime()),
+        endTime: String(context.to.getTime()),
+        limit: String(clampLimit(undefined, DEFAULT_LIMIT, MAX_LIMIT)),
+      })
+      const url = `${ENDPOINT}?${params.toString()}`
+      const response = await fetchText(url, {
+        timeoutMs: context.timeoutMs,
+        retryLimit: context.retryLimit,
+        headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
+        signal: context.signal,
+        minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+      })
+      return {
+        request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
+        httpStatus: response.status,
+        contentType: response.headers['content-type'],
+        body: response.body,
+        fetchedAt: new Date().toISOString(),
+      }
+    },
+    parse(body: Buffer, context: ParseContext): CandidateFact[] {
+      let rows: unknown
+      try {
+        rows = JSON.parse(body.toString('utf8'))
+      } catch (error) {
+        throw new Error(`响应不是合法 JSON：${errorMessage(error)}`)
+      }
+      if (!Array.isArray(rows)) throw new Error('Binance 响应缺少 K 线数组')
+
+      const symbol = (source.symbol ?? 'BTCUSDT').toUpperCase()
+      const interval = source.interval ?? '1h'
+      const facts: CandidateFact[] = []
+
+      for (const entry of rows) {
+        const row = entry as unknown[]
+        const openTimeMs = toNumber(row[0])
+        const closeTimeMs = toNumber(row[6])
+        if (!Number.isFinite(openTimeMs)) continue
+        const openTime = isoFromMs(openTimeMs)
+        const closeTime = Number.isFinite(closeTimeMs) ? isoFromMs(closeTimeMs) : openTime
+        const fact: CandidateFact = {
+          naturalKey: stableStringify({ source: source.id, symbol, interval, openTime }),
+          symbol,
+          unit: quoteAsset(symbol),
+          observedAt: closeTime,
+          period: `${openTime}/${closeTime}`,
+          fields: {
+            open: toNumber(row[1]),
+            high: toNumber(row[2]),
+            low: toNumber(row[3]),
+            close: toNumber(row[4]),
+            volume: toNumber(row[5]),
+            quoteVolume: toNumber(row[7]),
+            trades: toNumber(row[8]),
+            openTime,
+            closeTime,
+          },
+        }
+        if (inWindow(fact.observedAt, fact.publishedAt, context.from, context.to)) facts.push(fact)
+      }
+      return facts
+    },
+    async probe(context: FetchContext): Promise<{ ok: boolean; message?: string; status?: number }> {
+      try {
+        const params = new URLSearchParams({
+          symbol: (source.symbol ?? 'BTCUSDT').toUpperCase(),
+          interval: source.interval ?? '1h',
+          limit: '1',
+        })
+        const response = await fetchText(`${ENDPOINT}?${params.toString()}`, {
+          timeoutMs: Math.min(context.timeoutMs, 8000),
+          retryLimit: 0,
+          headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
+          signal: context.signal,
+          minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+        })
+        return { ok: response.status < 400, status: response.status }
+      } catch (error) {
+        return { ok: false, message: errorMessage(error) }
+      }
+    },
+  }
+}

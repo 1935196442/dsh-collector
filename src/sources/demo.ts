@@ -4,7 +4,8 @@
  */
 
 import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { CandidateFact } from '../core/contract.ts'
 import type { FetchContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
 
@@ -23,10 +24,30 @@ interface DemoFixture {
   }[]
 }
 
-const FIXTURE_URL = new URL('../fixtures/demo-market.json', import.meta.url)
+/**
+ * 夹具位置的候选顺序：产物目录（lib/）、源码目录（src/sources/）、当前工作目录。
+ * 允许 `--out` 把产物写到别的目录时仍能找到 fixtures/。
+ */
+const CANDIDATES = [
+  new URL('../fixtures/demo-market.json', import.meta.url),
+  new URL('../../fixtures/demo-market.json', import.meta.url),
+  pathToFileURL(join(process.cwd(), 'fixtures', 'demo-market.json')),
+]
+
+async function resolveFixtureUrl(): Promise<URL> {
+  for (const candidate of CANDIDATES) {
+    try {
+      await readFile(candidate)
+      return candidate
+    } catch {
+      continue
+    }
+  }
+  return CANDIDATES[0]
+}
 
 export function demoFixturePath(): string {
-  return fileURLToPath(FIXTURE_URL)
+  return fileURLToPath(CANDIDATES[0])
 }
 
 export function createDemoAdapter(source: SourceConfig): SourceAdapter {
@@ -34,14 +55,16 @@ export function createDemoAdapter(source: SourceConfig): SourceAdapter {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {
       if (context.signal.aborted) throw new Error('任务已取消')
-      const body = await readFile(FIXTURE_URL)
+      const fixtureUrl = await resolveFixtureUrl()
+      const body = await readFile(fixtureUrl)
+      const fixturePath = fileURLToPath(fixtureUrl)
       const params = {
         from: context.from.toISOString(),
         to: context.to.toISOString(),
-        fixture: demoFixturePath(),
+        fixture: fixturePath,
       }
       return {
-        request: { method: 'FILE', url: demoFixturePath(), params },
+        request: { method: 'FILE', url: fixturePath, params },
         httpStatus: 200,
         contentType: 'application/json',
         body,
@@ -74,7 +97,7 @@ export function createDemoAdapter(source: SourceConfig): SourceAdapter {
     },
     async probe(): Promise<{ ok: boolean; message?: string }> {
       try {
-        await readFile(FIXTURE_URL)
+        await readFile(await resolveFixtureUrl())
         return { ok: true }
       } catch (error) {
         return { ok: false, message: `演示数据不可读：${(error as Error).message}` }
