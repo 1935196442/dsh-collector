@@ -202,6 +202,38 @@ export class FileStore {
     return removed
   }
 
+  /**
+   * 按类别保留期清理归档：meta.category 命中 retention 时用对应天数，
+   * 未配置的类别回落 defaultDays。返回删除的归档数量。
+   */
+  async pruneArchivesByCategory(
+    retention: Partial<Record<Category, number>>,
+    defaultDays: number,
+  ): Promise<number> {
+    const now = Date.now()
+    let removed = 0
+    for (const meta of await this.listArchives(Number.POSITIVE_INFINITY)) {
+      const days = retention[meta.category] ?? defaultDays
+      const cutoff = now - days * 86_400_000
+      const fetched = Date.parse(meta.fetchedAt)
+      if (Number.isNaN(fetched) || fetched >= cutoff) continue
+      await this.removeArchiveFiles(meta.archiveId)
+      removed += 1
+    }
+    return removed
+  }
+
+  private async removeArchiveFiles(archiveId: string): Promise<void> {
+    const paths = this.archivePaths(archiveId)
+    for (const path of [paths.body, paths.meta]) {
+      try {
+        await rm(path, { force: true })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }
+  }
+
   // ---- 执行记录 -----------------------------------------------------------
 
   private executionPath(execId: string, startedAt: string): string {

@@ -1,8 +1,8 @@
 /** 数据契约：版本号、类别、事实记录与执行记录。下游只读这些字段。 */
 
 export const CONTRACT_VERSION = 'collector.fact/v1' as const
-export const PLUGIN_VERSION = '1.0.0'
-export const PARSER_VERSION = '1.0.0'
+export const PLUGIN_VERSION = '2.0.0'
+export const PARSER_VERSION = '2.0.0'
 
 export const CATEGORIES = ['market', 'news', 'macro', 'holdings', 'derivatives'] as const
 export type Category = (typeof CATEGORIES)[number]

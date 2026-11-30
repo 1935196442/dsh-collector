@@ -13,6 +13,7 @@ import {
 } from './contract.ts'
 import { normalizeFact } from './parse.ts'
 import { validateFact } from './quality.ts'
+import { runQuery, type QueryInput, type QueryResult } from './query.ts'
 import { FileStore } from './store.ts'
 import { createAdapter } from '../sources/registry.ts'
 import type { SourceConfig } from '../sources/types.ts'
@@ -35,6 +36,8 @@ export interface CollectorSettings {
   retryLimit: number
   maxBackfillDays: number
   archiveRetentionDays: number
+  /** 按类别覆盖归档保留天数；未列出的类别沿用 archiveRetentionDays。 */
+  archiveRetentionByCategory?: Partial<Record<Category, number>>
   sources: SourceConfig[]
 }
 
@@ -86,8 +89,17 @@ export interface StatusReport {
   intervalMinutes: number
   dataDir: string
   sources: SourceStatus[]
+  /** 连续失败达阈值的来源，供页面高亮与外部插件告警。 */
+  alerts: StatusAlert[]
   recentExecutions: { execId: string; trigger: string; status: string; startedAt: string; finishedAt?: string }[]
   storage: { archiveFiles: number; archiveBytes: number; facts: number; revisions: number }
+}
+
+export interface StatusAlert {
+  sourceId: string
+  label: string
+  consecutiveFailures: number
+  lastError?: { code: string; message: string; at: string }
 }
 
 export interface SelfcheckCheck {
@@ -120,6 +132,11 @@ export class CollectorEngine {
 
   dispose(): void {
     this.disposed = true
+  }
+
+  /** 数据目录的只读入口：工具与 RPC 要往同一个目录写导出文件。 */
+  get dataDir(): string {
+    return this.runtime.dataDir
   }
 
   // ---- 采集 ---------------------------------------------------------------
@@ -243,7 +260,11 @@ export class CollectorEngine {
       record.archiveIds.push(archived.meta.archiveId)
       exec.counts.archived += 1
 
-      const candidates = adapter.parse(raw.body, { fetchedAt: raw.fetchedAt })
+      const candidates = adapter.parse(raw.body, {
+        fetchedAt: raw.fetchedAt,
+        from: options.from,
+        to: options.to,
+      })
       const capped = options.maxItemsPerSource
         ? candidates.slice(0, options.maxItemsPerSource)
         : candidates
@@ -385,7 +406,10 @@ export class CollectorEngine {
 
   private async pruneArchives(settings: CollectorSettings): Promise<void> {
     try {
-      const removed = await this.archive.prune(settings.archiveRetentionDays)
+      const byCategory = settings.archiveRetentionByCategory ?? {}
+      const removed = Object.keys(byCategory).length > 0
+        ? await this.store.pruneArchivesByCategory(byCategory, settings.archiveRetentionDays)
+        : await this.archive.prune(settings.archiveRetentionDays)
       if (removed > 0) this.runtime.logger.info('[collector] 归档保留期清理：删除 %d 个归档', removed)
     } catch (error) {
       this.runtime.logger.warn('[collector] 归档清理失败：%s', errorMessage(error))
@@ -404,6 +428,13 @@ export class CollectorEngine {
 
   async executions(limit = 20): Promise<ExecutionRecord[]> {
     return await this.store.listExecutions(limit)
+  }
+
+  // ---- 查询 ---------------------------------------------------------------
+
+  /** 按类别/来源/标的/时间窗查已落库事实，返回最新 revision 与质量状态。 */
+  async query(input: QueryInput): Promise<QueryResult> {
+    return await runQuery(this.store, input)
   }
 
   // ---- 状态 ---------------------------------------------------------------
@@ -452,6 +483,15 @@ export class CollectorEngine {
 
     const executions = await this.store.listExecutions(10)
     const archiveUsage = await this.store.archiveUsage()
+    // 连续失败 3 次即告警：页面高亮、collector_status 与外部插件都能读到同一份判断。
+    const alerts: StatusAlert[] = sources
+      .filter(source => source.enabled && source.consecutiveFailures >= 3)
+      .map(source => ({
+        sourceId: source.sourceId,
+        label: source.label,
+        consecutiveFailures: source.consecutiveFailures,
+        lastError: source.lastError,
+      }))
     return {
       generatedAt: nowIso(),
       contractVersion: CONTRACT_VERSION,
@@ -459,6 +499,7 @@ export class CollectorEngine {
       intervalMinutes: settings.intervalMinutes,
       dataDir: this.runtime.dataDir,
       sources,
+      alerts,
       recentExecutions: executions.map(item => ({
         execId: item.execId,
         trigger: item.trigger,
