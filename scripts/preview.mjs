@@ -33,41 +33,52 @@ const module = registration.factory((id) => {
 
 const overview = {
   status: {
-    generatedAt: '2026-11-29T03:20:00.000Z',
+    generatedAt: '2026-11-30T03:20:00.000Z',
     contractVersion: 'collector.fact/v1',
     enabled: true,
     intervalMinutes: 30,
     dataDir: 'C:/Users/demo/.dsh/collector',
     sources: [
       {
-        sourceId: 'demo-market',
-        label: '内置演示行情',
+        sourceId: 'binance-btc-1h',
+        label: 'Binance BTC 1小时 K线',
         category: 'market',
-        kind: 'demo',
+        kind: 'binance',
         enabled: true,
         health: 'ok',
         consecutiveFailures: 0,
-        latestObservedAt: '2026-11-28T06:00:00.000Z',
-        latestAgeMinutes: 38,
+        latestObservedAt: '2026-11-30T02:59:59.999Z',
+        latestAgeMinutes: 12,
       },
       {
-        sourceId: 'news-feed',
-        label: '公告订阅',
+        sourceId: 'em-index-000001',
+        label: '上证指数日线',
+        category: 'market',
+        kind: 'eastmoney',
+        enabled: true,
+        health: 'ok',
+        consecutiveFailures: 0,
+        latestObservedAt: '2026-11-28T07:00:00.000Z',
+        latestAgeMinutes: 1170,
+      },
+      {
+        sourceId: 'em-news-caijing',
+        label: '财经新闻',
         category: 'news',
-        kind: 'http-json',
+        kind: 'em-news',
         enabled: true,
         health: 'degraded',
         consecutiveFailures: 1,
-        latestObservedAt: '2026-11-28T02:10:00.000Z',
-        latestAgeMinutes: 275,
-        gapHint: '最新数据距今 275 分钟，超过预期节奏 60 分钟的 3 倍，可能存在缺口或来源延迟',
-        lastError: { code: 'TIMEOUT', message: '请求超时（10000ms）', at: '2026-11-29T02:40:00.000Z' },
+        latestObservedAt: '2026-11-30T02:10:00.000Z',
+        latestAgeMinutes: 62,
+        gapHint: '最新数据距今 62 分钟，超过预期节奏 30 分钟的 3 倍，可能存在缺口或来源延迟',
+        lastError: { code: 'TIMEOUT', message: '请求超时（10000ms）', at: '2026-11-30T02:40:00.000Z' },
       },
       {
-        sourceId: 'macro-cn',
-        label: '宏观指标',
+        sourceId: 'em-macro-cpi',
+        label: 'CPI 月度指标',
         category: 'macro',
-        kind: 'http-json',
+        kind: 'em-macro',
         enabled: false,
         health: 'paused',
         consecutiveFailures: 0,
@@ -77,26 +88,26 @@ const overview = {
     storage: { archiveFiles: 18, archiveBytes: 7_340_032, facts: 1264, revisions: 1311 },
   },
   archives: [
-    { archiveId: 'demo-market/2026-11-28/6f2a91c4d8e35b70a1c9', sourceId: 'demo-market', category: 'market', fetchedAt: '2026-11-28T06:05:00.000Z', bytes: 2_048_000 },
-    { archiveId: 'news-feed/2026-11-28/41b7e0aa92c4d15f38de', sourceId: 'news-feed', category: 'news', fetchedAt: '2026-11-28T02:15:00.000Z', bytes: 96_512 },
-    { archiveId: 'demo-market/2026-11-28/9c34f0de11a7b8c2d5e6', sourceId: 'demo-market', category: 'market', fetchedAt: '2026-11-28T05:05:00.000Z', bytes: 2_046_720 },
+    { archiveId: 'binance-btc-1h/2026-11-30/6f2a91c4d8e35b70a1c9', sourceId: 'binance-btc-1h', category: 'market', fetchedAt: '2026-11-30T03:05:00.000Z', bytes: 2_048_000 },
+    { archiveId: 'em-news-caijing/2026-11-30/41b7e0aa92c4d15f38de', sourceId: 'em-news-caijing', category: 'news', fetchedAt: '2026-11-30T02:15:00.000Z', bytes: 96_512 },
+    { archiveId: 'em-index-000001/2026-11-28/9c34f0de11a7b8c2d5e6', sourceId: 'em-index-000001', category: 'market', fetchedAt: '2026-11-28T05:05:00.000Z', bytes: 2_046_720 },
   ],
   executions: [
     {
-      execId: 'exec-20261129030000-9f2c1a', trigger: 'schedule', status: 'partial', startedAt: '2026-11-29T03:00:00.000Z',
+      execId: 'exec-20261130030000-9f2c1a', trigger: 'schedule', status: 'partial', startedAt: '2026-11-30T03:00:00.000Z',
       counts: { written: 24, rejected: 1, suspicious: 0, archived: 2, parsed: 25, failed: 1 },
-      errors: [{ code: 'TIMEOUT', message: '请求超时（10000ms）', sourceId: 'news-feed' }],
+      errors: [{ code: 'TIMEOUT', message: '请求超时（10000ms）', sourceId: 'em-news-caijing' }],
     },
     {
-      execId: 'exec-20261129023000-4b71c0', trigger: 'manual', status: 'success', startedAt: '2026-11-29T02:30:00.000Z',
+      execId: 'exec-20261130023000-4b71c0', trigger: 'manual', status: 'success', startedAt: '2026-11-30T02:30:00.000Z',
       counts: { written: 12, rejected: 0, suspicious: 0, archived: 1, parsed: 12, failed: 0 },
     },
     {
-      execId: 'exec-20261129020000-1d8e77', trigger: 'replay', status: 'success', startedAt: '2026-11-29T02:00:00.000Z',
+      execId: 'exec-20261130020000-1d8e77', trigger: 'replay', status: 'success', startedAt: '2026-11-30T02:00:00.000Z',
       counts: { written: 0, rejected: 0, suspicious: 0, archived: 0, parsed: 12, failed: 0 },
     },
   ],
-  ui: { version: '1.0.0', dataDir: 'C:/Users/demo/.dsh/collector' },
+  ui: { version: '2.0.0', dataDir: 'C:/Users/demo/.dsh/collector' },
 }
 
 const rpc = { async call() { return { ok: true, value: overview } } }
@@ -130,6 +141,7 @@ const html = `<!doctype html>
     border-bottom: 1px solid rgba(91,140,255,.3);
   }
   ${module.DASHBOARD_CSS}
+  ${module.BROWSE_CSS}
 </style>
 </head>
 <body>
