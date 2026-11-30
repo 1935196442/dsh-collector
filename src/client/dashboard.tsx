@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { getTranslate, type Translate } from './locales.ts'
+import { DataBrowse } from './data-browse.tsx'
 
 interface RpcResult<T> {
   ok: boolean
@@ -155,6 +156,7 @@ export function CollectorDashboard(props: DashboardProps) {
   const [busy, setBusy] = useState<string | null>(null)
   const [days, setDays] = useState(1)
   const [checks, setChecks] = useState<SelfcheckReport | null>(null)
+  const [tab, setTab] = useState<'collect' | 'browse'>('collect')
   const alive = useRef(true)
 
   useEffect(() => {
@@ -282,6 +284,29 @@ export function CollectorDashboard(props: DashboardProps) {
         </div>
       </header>
 
+      <nav className="dcx-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'collect'}
+          className={`dcx-tab ${tab === 'collect' ? 'dcx-tab-on' : ''}`}
+          onClick={() => setTab('collect')}
+        >
+          {t('browse.tab.collect')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'browse'}
+          className={`dcx-tab ${tab === 'browse' ? 'dcx-tab-on' : ''}`}
+          onClick={() => setTab('browse')}
+        >
+          {t('browse.tab.browse')}
+        </button>
+      </nav>
+
+      {tab === 'collect' && (
+      <>
       {error && <p className="dcx-banner dcx-banner-bad" role="alert">{error}</p>}
       {notice && <p className="dcx-banner dcx-banner-ok">{notice}</p>}
       {status?.enabled === false && <p className="dcx-banner dcx-banner-hint">{t('dash.configHint')}</p>}
@@ -465,6 +490,10 @@ export function CollectorDashboard(props: DashboardProps) {
           </footer>
         </>
       )}
+      </>
+      )}
+
+      {tab === 'browse' && <DataBrowse rpc={rpc} t={t} />}
     </div>
   )
 }
@@ -499,6 +528,10 @@ export const DASHBOARD_CSS = `
 .dcx-title { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 650; letter-spacing: -.01em; }
 .dcx-sub { margin: 2px 0 0; font-size: 13px; opacity: .6; }
 .dcx-hero-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.dcx-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--dcx-line); }
+.dcx-tab { padding: 8px 14px; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; opacity: .6; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.dcx-tab:hover { opacity: .85; }
+.dcx-tab-on { opacity: 1; font-weight: 600; border-bottom-color: var(--dcx-accent); }
 .dcx-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--dcx-line); background: var(--dcx-soft); }
 .dcx-chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .8; }
 .dcx-chip-on { color: var(--dcx-ok); }

@@ -7,6 +7,15 @@
 
 import { ConfigCard, CONFIG_CSS } from './config-card.tsx'
 import { CollectorDashboard, CollectorIcon, DASHBOARD_CSS } from './dashboard.tsx'
+import {
+  BROWSE_CSS,
+  DataBrowse,
+  candleColor,
+  candleTone,
+  computeRange,
+  pctChange,
+  toFiniteNumber,
+} from './data-browse.tsx'
 import { NS, en, getTranslate, setTranslate, zh, type Translate } from './locales.ts'
 
 interface Slots {
@@ -33,6 +42,15 @@ export const inject = ['slots', 'locale', 'connection']
 // 供渲染冒烟与静态预览直接挂载；正式使用仍由 slot 渲染器调用。
 export { CollectorDashboard, DASHBOARD_CSS } from './dashboard.tsx'
 export { ConfigCard, CONFIG_CSS } from './config-card.tsx'
+export {
+  DataBrowse,
+  BROWSE_CSS,
+  candleColor,
+  candleTone,
+  computeRange,
+  pctChange,
+  toFiniteNumber,
+} from './data-browse.tsx'
 export { zh, en } from './locales.ts'
 
 export function apply(ctx: ClientCtx): void {
@@ -58,7 +76,7 @@ export function apply(ctx: ClientCtx): void {
     ctx.effect(() => {
       const style = document.createElement('style')
       style.dataset.plugin = 'dsh-collector'
-      style.textContent = `${CONFIG_CSS}\n${DASHBOARD_CSS}`
+      style.textContent = `${CONFIG_CSS}\n${DASHBOARD_CSS}\n${BROWSE_CSS}`
       document.head.append(style)
       return () => { style.remove() }
     }, 'collector: styles')
