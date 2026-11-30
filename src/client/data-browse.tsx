@@ -434,15 +434,33 @@ export function DataBrowse(props: DataBrowseProps) {
 
   const facts = useMemo(() => result?.facts ?? [], [result])
 
-  const candles: Candle[] = useMemo(() => {
-    const rows: Candle[] = []
+  // 一个标的一根 K 线序列。不同标的的价格量级差几个数量级（BTC 五万级、个股十几块），
+  // 混在同一个坐标系里会把小值全压成一条线，所以按 symbol + sourceId 分组，各自成图。
+  const candleSeries: Array<{ key: string; label: string; unit?: string; candles: Candle[] }> = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; unit?: string; candles: Candle[] }>()
     for (const fact of facts) {
       const ohlc = ohlcOf(fact)
       if (!ohlc) continue
-      rows.push({ time: factTime(fact) || fact.period || '', ...ohlc })
+      const key = `${fact.symbol ?? ''}|${fact.sourceId}`
+      const existing = map.get(key)
+      const candle: Candle = { time: factTime(fact) || fact.period || '', ...ohlc }
+      if (existing) existing.candles.push(candle)
+      else {
+        map.set(key, {
+          key,
+          label: fact.symbol ?? `${fact.sourceId}`,
+          unit: fact.unit,
+          candles: [candle],
+        })
+      }
     }
-    rows.sort((a, b) => a.time.localeCompare(b.time))
-    return rows.slice(-60)
+    for (const series of map.values()) {
+      series.candles.sort((a, b) => a.time.localeCompare(b.time))
+    }
+    return [...map.values()]
+      .sort((a, b) => b.candles.length - a.candles.length)
+      .slice(0, 4)
+      .map(series => ({ ...series, candles: series.candles.slice(-60) }))
   }, [facts])
 
   const groups: SeriesGroup[] = useMemo(() => {
@@ -537,10 +555,13 @@ export function DataBrowse(props: DataBrowseProps) {
             <span className="browse-suspicious-inline">{t('quality.suspicious')} {result.quality?.suspicious ?? 0}</span>
           </div>
 
-          {candles.length > 0 && (
-            <section className="browse-card">
+          {candleSeries.map((series, index) => (
+            <section className="browse-card" key={series.key}>
               <div className="browse-card-head">
-                <h2>{t('browse.candles')}</h2>
+                <h2>
+                  {index === 0 ? `${t('browse.candles')} · ` : ''}
+                  {series.label}{series.unit ? ` · ${series.unit}` : ''}
+                </h2>
                 <div className="browse-legend">
                   <span className="browse-swatch" style={{ background: CANDLE_UP_COLOR }} />
                   <span>{t('browse.legend.up')}</span>
@@ -548,9 +569,9 @@ export function DataBrowse(props: DataBrowseProps) {
                   <span>{t('browse.legend.down')}</span>
                 </div>
               </div>
-              <CandleChart candles={candles} />
+              <CandleChart candles={series.candles} />
             </section>
-          )}
+          ))}
 
           {groups.map(group => {
             const points = group.points
