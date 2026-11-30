@@ -3,6 +3,8 @@
 # 安装为 bundle 后，本文件的 insert 会往 profile 里加一条采集插件行。
 # 用户在插件页“采集插件 → 配置”里保存的值，会写到 profile 的
 # cordis.patch.yml（同一个 id 下），与插件代码分离，升级插件包不会覆盖。
+#
+# 2.0 的默认来源全部处于关闭状态：启用哪个源由用户决定，插件的定时器不替用户联网。
 - insert:
     - id: collector
       name: 'dsh-collector'
@@ -15,13 +17,17 @@
         retryLimit: 2
         maxBackfillDays: 7
         archiveRetentionDays: 90
+        archiveRetentionByCategory: {}
         sources:
-          - id: demo-market
-            label: 内置演示行情
-            kind: demo
+          - id: binance-btc-1h
+            label: Binance BTC 1小时 K线
+            kind: binance
             category: market
             enabled: false
             expectedIntervalMinutes: 60
+            symbol: BTCUSDT
+            interval: 1h
+            minIntervalMs: 1000
             rules:
               - id: close-must-be-positive
                 kind: range
@@ -31,3 +37,81 @@
                 kind: jump
                 field: close
                 maxJumpPct: 20
+          - id: okx-btc-1h
+            label: OKX BTC 1小时 K线（备用双源）
+            kind: okx
+            category: market
+            enabled: false
+            expectedIntervalMinutes: 60
+            symbol: BTC-USDT
+            interval: 1H
+            minIntervalMs: 1000
+            rules:
+              - id: close-must-be-positive
+                kind: range
+                field: close
+                min: 0.000001
+              - id: close-jump-guard
+                kind: jump
+                field: close
+                maxJumpPct: 20
+          - id: em-index-000001
+            label: 上证指数日线
+            kind: eastmoney
+            category: market
+            enabled: false
+            expectedIntervalMinutes: 1440
+            secid: '1.000001'
+            klt: 101
+            minIntervalMs: 1500
+            rules:
+              - id: close-must-be-positive
+                kind: range
+                field: close
+                min: 0.000001
+              - id: close-jump-guard
+                kind: jump
+                field: close
+                maxJumpPct: 20
+          - id: em-stock-000001-pa
+            label: 平安银行日线
+            kind: eastmoney
+            category: holdings
+            enabled: false
+            expectedIntervalMinutes: 1440
+            secid: '0.000001'
+            klt: 101
+            minIntervalMs: 1500
+            rules:
+              - id: close-must-be-positive
+                kind: range
+                field: close
+                min: 0.000001
+              - id: close-jump-guard
+                kind: jump
+                field: close
+                maxJumpPct: 20
+          - id: em-news-caijing
+            label: 财经新闻
+            kind: em-news
+            category: news
+            enabled: false
+            expectedIntervalMinutes: 30
+            column: '344'
+            minIntervalMs: 1500
+            rules:
+              - id: title-must-be-present
+                kind: required
+                field: title
+          - id: em-macro-cpi
+            label: CPI 月度指标
+            kind: em-macro
+            category: macro
+            enabled: false
+            expectedIntervalMinutes: 43200
+            reportName: RPT_ECONOMY_CPI
+            minIntervalMs: 1500
+            rules:
+              - id: cpi-value-must-be-present
+                kind: required
+                field: NATIONAL_SAME

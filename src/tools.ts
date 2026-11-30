@@ -1,11 +1,30 @@
-/** 面向 DSH 的工具契约：触发采集、查状态、自检、受控重放。 */
+/** 面向 DSH 的工具契约：触发采集、查状态、自检、受控重放、查询与导出。 */
 
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { CollectorEngine } from './core/collector.ts'
+import { buildCsv, buildJson } from './core/export.ts'
+import type { QueryInput } from './core/query.ts'
 import { defineTool } from './core/tool.ts'
 import { assertIsoBound } from './core/util.ts'
 
 interface ToolRegistry {
   register(definition: unknown): unknown
+}
+
+const CATEGORY_VALUES = ['market', 'news', 'macro', 'holdings', 'derivatives'] as const
+
+/** 工具参数 → QueryInput：时间用 ISO 校验，limit 交给 query 层截断。 */
+function queryOf(args: Record<string, unknown>): QueryInput {
+  return {
+    category: args.category as QueryInput['category'],
+    symbol: typeof args.symbol === 'string' && args.symbol.trim() !== '' ? args.symbol.trim() : undefined,
+    source: typeof args.source === 'string' && args.source.trim() !== '' ? args.source.trim() : undefined,
+    from: assertIsoBound(args.from as string | undefined, 'from')?.toISOString(),
+    to: assertIsoBound(args.to as string | undefined, 'to')?.toISOString(),
+    limit: args.limit as number | undefined,
+    order: args.order as QueryInput['order'],
+  }
 }
 
 export function registerCollectorTools(tools: ToolRegistry, engine: CollectorEngine): void {
@@ -93,6 +112,75 @@ export function registerCollectorTools(tools: ToolRegistry, engine: CollectorEng
     async execute(args, context) {
       const exec = await engine.replay(args.archiveId as string, context.signal)
       return summarize(exec)
+    },
+  }))
+
+  tools.register(defineTool({
+    name: 'collector_query',
+    description: '查询已落库的事实：可按类别、来源、标的、时间窗过滤，返回最新修订版与质量状态（ok/suspicious）。只读，不触发采集，不发网络请求。',
+    parameters: {
+      category: { type: 'string', enum: [...CATEGORY_VALUES], description: '类别；省略为全部' },
+      symbol: { type: 'string', description: '标的，如 BTCUSDT / 上证指数；大小写不敏感' },
+      source: { type: 'string', description: '来源 id；省略为全部来源' },
+      from: { type: 'string', description: '起始时间（ISO 8601，闭区间）；省略不设下界' },
+      to: { type: 'string', description: '结束时间（ISO 8601，闭区间）；省略不设上界' },
+      limit: { type: 'number', description: '返回条数，默认 100，上限 1000' },
+      order: { type: 'string', enum: ['asc', 'desc'], description: '按观测时间排序，默认 desc' },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        total: { type: 'number' },
+        returned: { type: 'number' },
+        truncated: { type: 'boolean' },
+        fields: { type: 'array', items: { type: 'string' } },
+        quality: { type: 'object' },
+        facts: { type: 'array', items: { type: 'object' } },
+      },
+    },
+    async execute(args) {
+      return await engine.query(queryOf(args))
+    },
+  }))
+
+  tools.register(defineTool({
+    name: 'collector_export',
+    description: '把查询结果导出为 CSV（UTF-8 BOM，Excel 直接打开不乱码）或 JSON 文件，写入插件数据目录的 exports/ 下并返回文件路径。只读查询，不触发采集。',
+    parameters: {
+      format: { type: 'string', enum: ['csv', 'json'], description: '导出格式，默认 csv' },
+      category: { type: 'string', enum: [...CATEGORY_VALUES], description: '类别；省略为全部' },
+      symbol: { type: 'string', description: '标的，大小写不敏感' },
+      source: { type: 'string', description: '来源 id' },
+      from: { type: 'string', description: '起始时间（ISO 8601，闭区间）' },
+      to: { type: 'string', description: '结束时间（ISO 8601，闭区间）' },
+      limit: { type: 'number', description: '导出行数，默认 100，上限 1000' },
+      order: { type: 'string', enum: ['asc', 'desc'], description: '排序方向，默认 desc' },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        filename: { type: 'string' },
+        format: { type: 'string' },
+        rows: { type: 'number' },
+        bytes: { type: 'number' },
+      },
+    },
+    async execute(args) {
+      const result = await engine.query(queryOf(args))
+      const payload = args.format === 'json' ? buildJson(result) : buildCsv(result)
+      const dir = join(engine.dataDir, 'exports')
+      await mkdir(dir, { recursive: true })
+      const path = join(dir, payload.filename)
+      await writeFile(path, payload.content, 'utf8')
+      return {
+        path,
+        filename: payload.filename,
+        format: payload.ext,
+        mime: payload.mime,
+        rows: payload.rows,
+        bytes: Buffer.byteLength(payload.content, 'utf8'),
+      }
     },
   }))
 }

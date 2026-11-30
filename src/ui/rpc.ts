@@ -4,6 +4,8 @@
  */
 
 import type { CollectorEngine } from '../core/collector.ts'
+import { buildCsv, buildJson } from '../core/export.ts'
+import type { QueryInput } from '../core/query.ts'
 import { errorMessage } from '../core/util.ts'
 
 export interface UiRpcDeps {
@@ -32,6 +34,23 @@ function boundedDays(value: unknown): number {
   const days = Number(value)
   if (!Number.isFinite(days)) return 1
   return Math.max(1, Math.min(365, Math.round(days)))
+}
+
+const CATEGORY_SET = new Set(['market', 'news', 'macro', 'holdings', 'derivatives'])
+
+/** 页面传来的筛选条件：类别走白名单，limit 上限 1000，时间交给查询层校验。 */
+function queryInput(payload: Payload): QueryInput {
+  const category = typeof payload.category === 'string' && CATEGORY_SET.has(payload.category)
+    ? payload.category as QueryInput['category']
+    : undefined
+  const symbol = typeof payload.symbol === 'string' && payload.symbol.trim() !== '' ? payload.symbol.trim() : undefined
+  const source = typeof payload.source === 'string' && payload.source.trim() !== '' ? payload.source.trim() : undefined
+  const from = typeof payload.from === 'string' && payload.from !== '' ? payload.from : undefined
+  const to = typeof payload.to === 'string' && payload.to !== '' ? payload.to : undefined
+  const limitRaw = Number(payload.limit)
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(1000, Math.floor(limitRaw)) : undefined
+  const order = payload.order === 'asc' ? 'asc' : 'desc'
+  return { category, symbol, source, from, to, limit, order }
 }
 
 export type CollectorRpcHandler = (
@@ -79,6 +98,17 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
     async selfcheck(payload): Promise<unknown> {
       const engine = await deps.engine()
       return await engine.selfcheck(payload.deep === true ? 'deep' : 'quick')
+    },
+
+    async query(payload): Promise<unknown> {
+      const engine = await deps.engine()
+      return await engine.query(queryInput(payload))
+    },
+
+    async export(payload): Promise<unknown> {
+      const engine = await deps.engine()
+      const result = await engine.query(queryInput(payload))
+      return payload.format === 'json' ? buildJson(result) : buildCsv(result)
     },
   }
 

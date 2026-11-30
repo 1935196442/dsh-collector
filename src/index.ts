@@ -13,9 +13,11 @@ import {
   CollectorEngine, type CollectorSettings, type CredentialStatus, type Logger,
 } from './core/collector.ts'
 import { PLUGIN_VERSION } from './core/contract.ts'
+import type { QueryInput, QueryResult } from './core/query.ts'
 import { errorMessage } from './core/util.ts'
 import { registerCollectorTools } from './tools.ts'
 import { createCollectorRpc } from './ui/rpc.ts'
+import { DEFAULT_SOURCES } from './sources/templates.ts'
 import type { SourceConfig, SourceKind } from './sources/types.ts'
 import type { Category } from './core/contract.ts'
 
@@ -32,9 +34,12 @@ export interface CollectorConfig {
   retryLimit: VolatileLike<number>
   maxBackfillDays: VolatileLike<number>
   archiveRetentionDays: VolatileLike<number>
+  archiveRetentionByCategory?: VolatileLike<Partial<Record<Category, number>>>
   dataDir?: string
   sources: VolatileLike<SourceConfig[]>
 }
+
+const retention = (min: number) => z.number().step(1).min(min).max(3650)
 
 export const Config = z.object({
   enabled: z.boolean().default(false).volatile(),
@@ -43,7 +48,14 @@ export const Config = z.object({
   maxConcurrency: z.number().step(1).min(1).max(8).default(2).volatile(),
   retryLimit: z.number().step(1).min(0).max(5).default(2).volatile(),
   maxBackfillDays: z.number().step(1).min(1).max(365).default(7).volatile(),
-  archiveRetentionDays: z.number().step(1).min(1).max(3650).default(90).volatile(),
+  archiveRetentionDays: retention(1).default(90).volatile(),
+  archiveRetentionByCategory: z.object({
+    market: retention(1),
+    news: retention(1),
+    macro: retention(1),
+    holdings: retention(1),
+    derivatives: retention(1),
+  }).default({}).volatile(),
   dataDir: z.string().description('数据目录；省略时用 $DSH_HOME/collector'),
   sources: z.array(z.object({
     id: z.string().required(),
@@ -54,6 +66,14 @@ export const Config = z.object({
     expectedIntervalMinutes: z.number(),
     credentialRef: z.string(),
     endpoint: z.string(),
+    // 真实来源的定位字段：只来自配置，工具参数不能传。
+    symbol: z.string(),
+    interval: z.string(),
+    secid: z.string(),
+    klt: z.number(),
+    column: z.string(),
+    reportName: z.string(),
+    minIntervalMs: z.number(),
     rules: z.array(z.object({
       id: z.string().required(),
       kind: z.string().required(),
@@ -62,18 +82,7 @@ export const Config = z.object({
       max: z.number(),
       maxJumpPct: z.number(),
     })),
-  })).default([{
-    id: 'demo-market',
-    label: '内置演示行情',
-    kind: 'demo',
-    category: 'market',
-    enabled: false,
-    expectedIntervalMinutes: 60,
-    rules: [
-      { id: 'close-must-be-positive', kind: 'range', field: 'close', min: 0.000001 },
-      { id: 'close-jump-guard', kind: 'jump', field: 'close', maxJumpPct: 20 },
-    ],
-  }]).volatile(),
+  })).default(DEFAULT_SOURCES).volatile(),
 })
 
 function read<T>(value: VolatileLike<T>, fallback: T): T {
@@ -100,6 +109,7 @@ function normalizeSources(value: SourceConfig[]): SourceConfig[] {
 }
 
 function settingsOf(config: CollectorConfig): CollectorSettings {
+  const byCategory = read<Partial<Record<Category, number>>>(config.archiveRetentionByCategory as VolatileLike<Partial<Record<Category, number>>>, {})
   return {
     enabled: read(config.enabled, false),
     intervalMinutes: read(config.intervalMinutes, 0),
@@ -108,6 +118,7 @@ function settingsOf(config: CollectorConfig): CollectorSettings {
     retryLimit: read(config.retryLimit, 2),
     maxBackfillDays: read(config.maxBackfillDays, 7),
     archiveRetentionDays: read(config.archiveRetentionDays, 90),
+    archiveRetentionByCategory: byCategory && typeof byCategory === 'object' ? byCategory : {},
     sources: normalizeSources(read(config.sources, [])),
   }
 }
@@ -193,11 +204,33 @@ export function apply(ctx: Context, config: CollectorConfig): void {
 
   const engineReady = CollectorEngine.create(runtime)
 
+  /** 提供给其他插件的服务面：只暴露读与受控触发，不暴露存储与适配器。 */
+  function provideService(engine: CollectorEngine): void {
+    const service = {
+      version: PLUGIN_VERSION,
+      dataDir,
+      query: (input: QueryInput): Promise<QueryResult> => engine.query(input),
+      status: () => engine.status(),
+      collect: (input: Parameters<CollectorEngine['collect']>[0]) => engine.collect(input),
+      selfcheck: (mode: 'quick' | 'deep' = 'quick') => engine.selfcheck(mode),
+      archives: (limit = 20) => engine.archives(limit),
+      executions: (limit = 20) => engine.executions(limit),
+    }
+    try {
+      // cordis 4：provide 归当前 fiber 所有，插件卸载时自动撤销。
+      ctx.provide('collector', service)
+      logger.info('[collector] 已提供 collector 服务：其他插件可用 ctx.get("collector") 读取')
+    } catch (error) {
+      logger.warn(`[collector] collector 服务注册失败：${errorMessage(error)}`)
+    }
+  }
+
   engineReady.then((engine) => {
     if (disposed) {
       engine.dispose()
       return
     }
+    provideService(engine)
     const registry = (ctx as unknown as { tools?: { register(definition: unknown): unknown } }).tools
     if (!registry) {
       logger.error('[collector] 未找到 tools 服务，插件未完成装配')
@@ -284,3 +317,6 @@ export function apply(ctx: Context, config: CollectorConfig): void {
 
 export { CollectorEngine } from './core/collector.ts'
 export { CONTRACT_VERSION, PARSER_VERSION, PLUGIN_VERSION } from './core/contract.ts'
+export { DEFAULT_SOURCES } from './sources/templates.ts'
+export { runQuery } from './core/query.ts'
+export { buildCsv, buildJson } from './core/export.ts'
