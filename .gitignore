@@ -1,5 +1,6 @@
 node_modules/
-test/smoke.mjs
+test/*.mjs
+tmp/
 *.log
 .env
 .DS_Store

@@ -1,0 +1,217 @@
+/**
+ * 装配层端到端验收（离线）：用一个最小的假 ctx 真实调用插件的 apply()，
+ * 验证 2.0 的三条出口都真的接上了——
+ *   ① 六个工具注册到 tools 服务；
+ *   ② ctx.provide('collector') 暴露的服务能被别的插件 ctx.get 到并读出数据；
+ *   ③ /collector RPC 的 query / export 端点按信封形状返回。
+ * 全程不发网络：用 demo 来源（读包内夹具）跑完整“采集→归档→校验→落库→查询”。
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { apply, type CollectorConfig } from '../src/index.ts'
+import type { SourceConfig } from '../src/sources/types.ts'
+
+const dataDir = await mkdtemp(join(tmpdir(), 'dsh-collector-accept-'))
+const disposers: (() => void)[] = []
+const tools = new Map<string, { name: string; execute(args: Record<string, unknown>, context: { signal: AbortSignal }): Promise<unknown> }>()
+const services = new Map<string, unknown>()
+let rpc: { channel: string; handler: (...args: unknown[]) => Promise<unknown> } | undefined
+
+const fakeCtx = {
+  effect(factory: () => (() => void) | void) {
+    const dispose = factory()
+    if (typeof dispose === 'function') disposers.push(dispose)
+  },
+  inject(_deps: string[], callback: (ctx: unknown) => void) {
+    callback(fakeCtx)
+  },
+  get(name: string) {
+    return services.get(name)
+  },
+  provide(name: string, value: unknown) {
+    services.set(name, value)
+    return () => services.delete(name)
+  },
+  tools: {
+    register(definition: { name: string }) {
+      tools.set(definition.name, definition as never)
+      return () => tools.delete(definition.name)
+    },
+  },
+}
+
+services.set('logger', { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} })
+services.set('connection', {
+  register(_ctx: unknown, channel: string, handler: never) {
+    rpc = { channel, handler }
+    return () => {}
+  },
+})
+services.set('webServer', {})
+
+// demo 来源：离线可跑完整链路；另放一个未启用的真实来源，确认模板配置能过 Config 之外的校验。
+const sources: SourceConfig[] = [
+  {
+    id: 'demo-market',
+    label: '内置演示行情',
+    kind: 'demo',
+    category: 'market',
+    enabled: true,
+    expectedIntervalMinutes: 60,
+    rules: [
+      { id: 'close-must-be-positive', kind: 'range', field: 'close', min: 0.000001 },
+      { id: 'close-jump-guard', kind: 'jump', field: 'close', maxJumpPct: 20 },
+    ],
+  },
+  {
+    id: 'binance-btc-1h',
+    label: 'Binance BTC 1小时 K线',
+    kind: 'binance',
+    category: 'market',
+    enabled: false,
+    symbol: 'BTCUSDT',
+    interval: '1h',
+    minIntervalMs: 1000,
+  },
+]
+
+const config = {
+  enabled: true,
+  intervalMinutes: 0,
+  defaultTimeoutMs: 5000,
+  maxConcurrency: 2,
+  retryLimit: 0,
+  maxBackfillDays: 30,
+  archiveRetentionDays: 90,
+  archiveRetentionByCategory: {},
+  dataDir,
+  sources,
+} as unknown as CollectorConfig
+
+let passed = 0
+function ok(name: string): void {
+  passed += 1
+  console.log(`PASS ${name}`)
+}
+
+async function waitFor<T>(probe: () => T | undefined, label: string, timeoutMs = 8000): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = probe()
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error(`等待超时：${label}`)
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+}
+
+try {
+  apply(fakeCtx as never, config)
+
+  const collector = await waitFor(
+    () => services.get('collector') as undefined | {
+      version: string
+      query(input: Record<string, unknown>): Promise<{ total: number; facts: { factId: string; category: string }[] }>
+      status(): Promise<{ sources: { health: string }[]; storage: { facts: number } }>
+      collect(input: Record<string, unknown>): Promise<{ counts: { written: number } }>
+      dataDir: string
+    },
+    'ctx.get("collector") 服务',
+  )
+  assert.equal(collector.version, '2.0.0')
+  assert.equal(collector.dataDir, dataDir)
+  ok('服务暴露：其他插件通过 ctx.get("collector") 拿到服务对象（version 2.0.0）')
+
+  const expectedTools = ['collector_run', 'collector_status', 'collector_selfcheck', 'collector_replay', 'collector_query', 'collector_export']
+  for (const name of expectedTools) assert.ok(tools.has(name), `缺少工具 ${name}`)
+  ok(`工具注册：${expectedTools.length} 个工具全部注册（${expectedTools.join(', ')}）`)
+
+  const first = await collector.collect({ trigger: 'manual' })
+  assert.equal(first.counts.written, 6)
+  ok('服务采集：demo 来源写入 6 条事实')
+
+  const status = await collector.status()
+  assert.equal(status.sources.find(source => source.health === 'ok') !== undefined, true)
+  assert.equal(status.storage.facts, 6)
+  ok('状态：来源 health=ok，事实数 6')
+
+  const queryTool = tools.get('collector_query')
+  assert.ok(queryTool)
+  const queried = await queryTool!.execute({ category: 'market', limit: 3 }, { signal: new AbortController().signal }) as {
+    returned: number
+    total: number
+    quality: { ok: number }
+    fields: string[]
+    facts: { factId: string; fields: Record<string, unknown> }[]
+  }
+  assert.equal(queried.returned, 3)
+  assert.equal(queried.total, 6)
+  assert.ok(queried.fields.includes('close'), '返回应带 fields 并集')
+  assert.ok(queried.facts.every(fact => typeof fact.fields.close === 'number'))
+  ok('collector_query：按类别查到刚采的 K线，fields/quality 齐全')
+
+  const windowed = await queryTool!.execute({
+    category: 'market',
+    from: '2020-01-01T00:00:00.000Z',
+    to: '2099-01-01T00:00:00.000Z',
+    limit: 10,
+  }, { signal: new AbortController().signal }) as { total: number }
+  assert.equal(windowed.total, 6)
+  ok('collector_query：时间窗过滤（2020→2099 全覆盖）命中 6 条')
+
+  const again = await collector.collect({ trigger: 'manual' })
+  assert.equal(again.counts.written, 0)
+  assert.equal((await collector.status()).storage.facts, 6)
+  ok('幂等：同一时段重复采集，事实数不增加')
+
+  const exportTool = tools.get('collector_export')
+  assert.ok(exportTool)
+  const exported = await exportTool!.execute({ format: 'csv', category: 'market' }, { signal: new AbortController().signal }) as {
+    path: string
+    rows: number
+    bytes: number
+  }
+  const csv = await readFile(exported.path, 'utf8')
+  assert.equal(exported.rows, 6)
+  assert.ok(csv.startsWith('\uFEFF'), 'CSV 必须带 UTF-8 BOM')
+  assert.ok(csv.includes('\r\n'), 'CSV 必须用 CRLF 行尾')
+  assert.ok(
+    csv.split('\r\n')[0].replace(/^\uFEFF/, '').startsWith('category,sourceId,symbol'),
+    'CSV 表头应符合约定',
+  )
+  ok(`collector_export：写出 CSV（${exported.bytes} 字节，BOM + CRLF + 表头正确）`)
+
+  assert.ok(rpc, 'RPC 未注册')
+  assert.equal(rpc!.channel, '/collector')
+  const owner = { principal: { kind: 'owner' } }
+  const rpcQuery = await rpc!.handler('query', { category: 'market', limit: 2 }, undefined, owner) as {
+    ok: boolean
+    value: { returned: number; facts: unknown[] }
+  }
+  assert.equal(rpcQuery.ok, true)
+  assert.equal(rpcQuery.value.returned, 2)
+  ok('RPC query：/collector 通道按 { ok, value } 返回 2 条')
+
+  const rpcExport = await rpc!.handler('export', { format: 'csv' }, undefined, owner) as {
+    ok: boolean
+    value: { content: string; filename: string; mime: string }
+  }
+  assert.equal(rpcExport.ok, true)
+  assert.ok(rpcExport.value.content.startsWith('\uFEFF'))
+  assert.match(rpcExport.value.filename, /^collector-all-\d{14}\.csv$/)
+  ok('RPC export：返回带 BOM 的 CSV 文本与规范文件名')
+
+  const guest = await rpc!.handler('query', {}, undefined, { principal: { kind: 'guest' } }) as { ok: boolean; error: { code: string } }
+  assert.equal(guest.ok, false)
+  assert.equal(guest.error.code, 'collector/forbidden')
+  ok('RPC 鉴权：非 owner 请求被拒绝')
+
+  console.log(`\n${passed} checks passed. data dir: ${dataDir}`)
+} finally {
+  for (const dispose of disposers.reverse()) {
+    try { dispose() } catch { /* 清理失败不影响结论 */ }
+  }
+  if (!process.env.KEEP_ACCEPT_DIR) await rm(dataDir, { recursive: true, force: true })
+}

@@ -1,6 +1,6 @@
 {
   "name": "dsh-collector",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "采集插件：把外部来源发布的原始事实先归档、再校验并幂等落库，通过 DSH 工具与插件页配置对外提供。",
   "type": "module",
   "main": "lib/index.js",
@@ -21,7 +21,9 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node build.mjs --test && node test/smoke.mjs && node test/ui-render.mjs",
+    "test": "node build.mjs --test && node test/smoke.mjs && node test/adapters.mjs && node test/query.mjs && node test/acceptance.mjs && node test/ui-render.mjs",
+    "soak": "node build.mjs --test && node test/soak.mjs",
+    "live": "node build.mjs && node scripts/live-check.mjs",
     "preview": "node build.mjs && node scripts/preview.mjs"
   },
   "keywords": [

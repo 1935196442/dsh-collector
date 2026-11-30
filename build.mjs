@@ -7,12 +7,22 @@
  */
 
 import { build } from 'esbuild'
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(fileURLToPath(import.meta.url))
 const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+
+/**
+ * `--out <dir>`：把两半产物写到别的目录（相对路径按仓库根解析）。
+ * 并行开发时各人用各自的输出目录，避免互相覆盖 lib/。
+ * 默认仍写 lib/。
+ */
+const outFlag = process.argv.indexOf('--out')
+const outDir = outFlag > -1 && process.argv[outFlag + 1]
+  ? (isAbsolute(process.argv[outFlag + 1]) ? process.argv[outFlag + 1] : resolve(root, process.argv[outFlag + 1]))
+  : join(root, 'lib')
 
 /** DSH 安装目录名（随平台略有差异，逐一尝试）。 */
 const DSH_APP_DIRS = ['deepseek harness', 'DeepSeek Harness', 'deepseek-harness', 'DeepSeekHarness']
@@ -88,13 +98,13 @@ const shared = {
   legalComments: 'none',
 }
 
-await mkdir(join(root, 'lib'), { recursive: true })
+await mkdir(outDir, { recursive: true })
 
 // Host：Node ESM。cordis 只以类型出现，运行时不需要解析。
 await build({
   ...shared,
   entryPoints: [join(root, 'src/index.ts')],
-  outfile: join(root, 'lib/index.js'),
+  outfile: join(outDir, 'index.js'),
   platform: 'node',
   format: 'esm',
   target: 'node20',
@@ -128,18 +138,24 @@ ${clientCode}
   },
 });
 `
-await writeFile(join(root, 'lib/client.js'), header, 'utf8')
+await writeFile(join(outDir, 'client.js'), header, 'utf8')
 
 if (process.argv.includes('--test')) {
-  await build({
-    ...shared,
-    entryPoints: [join(root, 'test/smoke.ts')],
-    outfile: join(root, 'test/smoke.mjs'),
-    platform: 'node',
-    format: 'esm',
-    target: 'node20',
-    external: ['@deepseek-ai/cordis'],
-  })
+  // 每个 test/*.ts 打成一个同名 .mjs，新增测试文件不需要改构建脚本。
+  const testDir = join(root, 'test')
+  for (const name of await readdir(testDir)) {
+    if (!name.endsWith('.ts')) continue
+    await build({
+      ...shared,
+      entryPoints: [join(testDir, name)],
+      outfile: join(testDir, name.replace(/\.ts$/, '.mjs')),
+      platform: 'node',
+      format: 'esm',
+      target: 'node20',
+      external: ['@deepseek-ai/cordis'],
+    })
+  }
+  console.log(`built tests: ${(await readdir(testDir)).filter(name => name.endsWith('.mjs')).join(', ')}`)
 }
 
-console.log(`built ${packageJson.name}@${packageJson.version}: lib/index.js, lib/client.js`)
+console.log(`built ${packageJson.name}@${packageJson.version}: ${join(outDir, 'index.js')}, ${join(outDir, 'client.js')}`)
