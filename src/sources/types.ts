@@ -1,4 +1,14 @@
-/** 来源适配器契约。新增来源只实现此接口，不触碰存储与工具层。 */
+/**
+ * 来源适配器契约。新增来源只实现此接口，不触碰存储与工具层。
+ *
+ * 配置类型是**判别联合**：公共字段放 `SourceCommon`，每个 kind 只带自己真正会读的
+ * 定位字段。这样做的理由很实在 —— 早先所有 kind 共用一个大而全的接口，
+ * `secid` / `klt` / `column` / `reportName` 全都标成可选，于是：
+ *   - 给 binance 来源手写 `secid` 编译器不拦，运行时静默忽略，配错了要等到采不到数据才发现；
+ *   - `source.endpoint` 在 http-json 里必须存在，却只能是 `string | undefined`，
+ *     每个读它的地方都得 `as string` 或再判一次空。
+ * 改成联合之后，switch(kind) 一进去字段就自动收窄，多余的字段在配置校验阶段被拒。
+ */
 
 import type { CandidateFact, Category } from '../core/contract.ts'
 import type { QualityRule } from '../core/quality.ts'
@@ -7,35 +17,102 @@ export type SourceKind =
   | 'demo' | 'http-json'
   | 'binance' | 'okx' | 'eastmoney' | 'em-news' | 'em-macro'
 
-export interface SourceConfig {
+/** 所有 kind 共有的字段。 */
+export interface SourceCommon {
   id: string
   label: string
-  kind: SourceKind
   category: Category
   enabled: boolean
+  /** 预期数据节奏（分钟），用于缺口提示；0 或缺省表示不判缺口。 */
   expectedIntervalMinutes?: number
+  /** 凭据引用名（凭据服务里的键），需要鉴权的来源才用。 */
   credentialRef?: string
-  /** http-json：允许 {from}/{to} 占位符的地址。 */
-  endpoint?: string
-  /** binance 交易对，如 BTCUSDT；okx 实例，如 BTC-USDT。 */
-  symbol?: string
-  /** 计价/计量单位，如 CNY / HKD / USD / USDT；省略时由适配器按市场推断。 */
-  unit?: string
-  /** binance: 1h / 1d；okx: 1H / 1D。 */
-  interval?: string
-  /** eastmoney：市场.代码，如 1.000001（沪）/ 0.000001（深）。 */
-  secid?: string
-  /** eastmoney K 线周期：101 日线 / 60 小时线 / 1 分钟。 */
-  klt?: number
-  /** em-news：栏目号，如 344。 */
-  column?: string
-  /** em-macro：东财数据中心报表名，如 RPT_ECONOMY_CPI。 */
-  reportName?: string
   /** 该来源最小请求间隔（毫秒），缺省由适配器给默认值。 */
   minIntervalMs?: number
   /** 该来源响应体字节上限，缺省用全局设置（20 MiB）。 */
   maxBodyBytes?: number
   rules?: QualityRule[]
+}
+
+/** 演示来源：内置 fixture，不联网。 */
+export interface DemoSource extends SourceCommon {
+  kind: 'demo'
+}
+
+/** 任意 JSON 接口：endpoint 必填，允许 {from}/{to} 占位符。 */
+export interface HttpJsonSource extends SourceCommon {
+  kind: 'http-json'
+  endpoint: string
+}
+
+export interface BinanceSource extends SourceCommon {
+  kind: 'binance'
+  /** 交易对，如 BTCUSDT。 */
+  symbol?: string
+  /** 1h / 1d。 */
+  interval?: string
+  /** 计价/计量单位；省略时按交易对后缀推断。 */
+  unit?: string
+}
+
+export interface OkxSource extends SourceCommon {
+  kind: 'okx'
+  /** 实例 id，如 BTC-USDT。 */
+  symbol?: string
+  /** 1H / 1D。 */
+  interval?: string
+  unit?: string
+}
+
+export interface EastmoneySource extends SourceCommon {
+  kind: 'eastmoney'
+  /** 市场.代码，如 1.000001（沪）/ 0.000001（深）。 */
+  secid?: string
+  /** K 线周期：101 日线 / 60 小时线 / 1 分钟。 */
+  klt?: number
+  /** 计价单位；省略时按 secid 所属市场推断（CNY / HKD / USD）。 */
+  unit?: string
+}
+
+export interface EmNewsSource extends SourceCommon {
+  kind: 'em-news'
+  /** 栏目号，如 344。 */
+  column?: string
+}
+
+export interface EmMacroSource extends SourceCommon {
+  kind: 'em-macro'
+  /** 东财数据中心报表名，如 RPT_ECONOMY_CPI。 */
+  reportName?: string
+}
+
+export type SourceConfig =
+  | DemoSource
+  | HttpJsonSource
+  | BinanceSource
+  | OkxSource
+  | EastmoneySource
+  | EmNewsSource
+  | EmMacroSource
+
+/** 按 kind 取对应的配置类型，适配器实现用它声明自己只接受某一种。 */
+export type SourceConfigOf<K extends SourceKind> = Extract<SourceConfig, { kind: K }>
+
+/** 某个 kind 的专属字段名（不含公共字段），配置校验用它剔除多余字段。 */
+export const KIND_SPECIFIC_FIELDS: Record<SourceKind, readonly string[]> = {
+  'demo': [],
+  'http-json': ['endpoint'],
+  'binance': ['symbol', 'interval', 'unit'],
+  'okx': ['symbol', 'interval', 'unit'],
+  'eastmoney': ['secid', 'klt', 'unit'],
+  'em-news': ['column'],
+  'em-macro': ['reportName'],
+}
+
+export const SOURCE_KINDS = Object.keys(KIND_SPECIFIC_FIELDS) as SourceKind[]
+
+export function isSourceKind(value: unknown): value is SourceKind {
+  return typeof value === 'string' && (SOURCE_KINDS as string[]).includes(value)
 }
 
 export interface FetchContext {

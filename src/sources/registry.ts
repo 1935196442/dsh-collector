@@ -1,4 +1,16 @@
-/** 按配置里的 kind 构造适配器；未知 kind 在配置校验阶段就被拒绝。 */
+/**
+ * 按配置里的 kind 构造适配器。
+ *
+ * 这里同时是「判别联合是否真的收窄了」的活证据：每个 case 分支里 source 的类型自动变成
+ * 对应的 XxxSource，工厂函数的入参类型与之匹配就编译通过、不匹配就报错。
+ *
+ * 少写一个 case 时，默认分支会报错。验证方式（实测过）：
+ * 删掉 `case 'em-macro'` 后有
+ *   error TS1360: Type 'EmMacroSource' does not satisfy the expected type 'never'
+ * 注意不能用 `const exhaustive: never = source` —— 判别联合收窄后 source 的类型
+ * 在默认分支里是 any，那句会报 `Type 'any' is not assignable to type 'never'`，
+ * 反而掩盖了真正的问题。`satisfies never` 才是对的写法。
+ */
 
 import { createBinanceAdapter } from './binance.ts'
 import { createEmMacroAdapter } from './emMacro.ts'
@@ -25,9 +37,8 @@ export function createAdapter(source: SourceConfig): SourceAdapter {
       return createEmNewsAdapter(source)
     case 'em-macro':
       return createEmMacroAdapter(source)
-    default: {
-      const exhaustive: never = source.kind
-      throw new Error(`未知来源类型：${String(exhaustive)}`)
-    }
+    default:
+      // 穷尽性检查：新增 kind 却忘了写 case 时，这一行会编译失败。
+      throw new Error(`未知来源类型：${String((source satisfies never as SourceConfig).kind)}`)
   }
 }

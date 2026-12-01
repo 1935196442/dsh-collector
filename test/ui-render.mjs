@@ -93,6 +93,8 @@ const queryResult = {
   order: 'desc',
   fields: ['open', 'high', 'low', 'close', 'volume', 'title', 'mediaName', 'value'],
   quality: { ok: 9, suspicious: 1, sources: ['demo-market', 'em-news-caijing', 'em-macro-cpi'] },
+  // 默认走索引（常态）。退化提示的用例在下面单独切换这个值来验证。
+  source: 'index',
   facts: [
     { factId: 'f-1', revision: 1, category: 'market', sourceId: 'demo-market', symbol: 'BTCUSDT', unit: 'USDT', naturalKey: 'k1', observedAt: '2026-11-29T01:00:00.000Z', period: '1h', publishedAt: undefined, collectedAt: '2026-11-29T01:05:00.000Z', ingestedAt: '2026-11-29T01:05:01.000Z', rawArchiveId: 'a1', quality: { status: 'ok', rules: [] }, fields: { open: 100, high: 102, low: 99, close: 101, volume: 10 } },
     { factId: 'f-2', revision: 1, category: 'market', sourceId: 'demo-market', symbol: 'BTCUSDT', unit: 'USDT', naturalKey: 'k2', observedAt: '2026-11-29T02:00:00.000Z', period: '1h', collectedAt: '2026-11-29T02:05:00.000Z', ingestedAt: '2026-11-29T02:05:01.000Z', rawArchiveId: 'a2', quality: { status: 'ok', rules: [] }, fields: { open: 101, high: 101.5, low: 99.8, close: 100.4, volume: 8 } },
@@ -251,5 +253,49 @@ const configText = JSON.stringify(configTree.toJSON())
 assert.ok(configText.includes('field.enabled'))
 assert.ok(configText.includes('demo-market'))
 console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
+
+// ---- 索引退化提示 ---------------------------------------------------------
+//
+// 索引有四条退化路径（文件不存在 / 落后 / 损坏行过多 / 无有效行），任意一条触发，
+// 查询都正常返回正确结果，只慢 18~31 倍。这是最难归因的一类问题 ——
+// 没有报错、没有异常数据，只有「越来越慢」。界面上那行提示是唯一可见信号，
+// 所以必须钉住：走索引时不显示（常态不占位），走回退扫描时必须显示。
+
+{
+  // 上面的浏览页已经渲染过一次，此时 source 是 'index'。
+  const indexedText = JSON.stringify(tree.toJSON())
+  assert.ok(
+    !indexedText.includes('browse.summary.degraded'),
+    '走索引（常态）时不应显示退化提示，否则每次查询都在喊狼来了',
+  )
+
+  // 把同一个 mock 对象的 source 改成 scan，触发一次重新查询。
+  queryResult.source = 'scan'
+  const browseBtn2 = findButton(tree.root, 'browse.tab.collect')
+  const browseBtn3 = findButton(tree.root, 'browse.tab.browse')
+  await act(async () => {
+    browseBtn2.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await act(async () => {
+    browseBtn3.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+
+  const degradedText = JSON.stringify(tree.toJSON())
+  assert.ok(
+    degradedText.includes('browse.summary.degraded'),
+    '回退扫目录时必须显示退化提示，否则「索引悄悄退化」对用户完全不可见',
+  )
+  // 提示必须带 title（悬停说明），否则用户只看到一句「正在全库扫描」不知所以。
+  assert.ok(
+    degradedText.includes('browse.summary.degradedHint'),
+    '退化提示应带 title 说明（悬停可见的长解释）',
+  )
+
+  queryResult.source = 'index'
+  console.log('PASS 数据浏览：索引退化时有可见提示，走索引时不打扰')
+}
 
 await act(async () => { tree.unmount(); configTree.unmount() })

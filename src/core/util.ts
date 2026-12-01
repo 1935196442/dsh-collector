@@ -201,3 +201,19 @@ export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
   return typeof error === 'string' ? error : JSON.stringify(error)
 }
+
+/**
+ * 带错误码的运行时错误。
+ * 存在的理由：调用方（工具、RPC、其他插件）需要按码分支，而 message 是人类可读的中文，
+ * 两者不该互相耦合 —— 靠正则匹配中文来判断「是不是并发冲突」太脆。
+ */
+export class CollectorError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message)
+    this.name = 'CollectorError'
+  }
+}
+
+export function isCollectorError(error: unknown, code: string): boolean {
+  return error instanceof CollectorError && error.code === code
+}

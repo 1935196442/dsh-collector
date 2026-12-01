@@ -14,11 +14,13 @@ import {
 } from './core/collector.ts'
 import { PLUGIN_VERSION } from './core/contract.ts'
 import type { QueryInput, QueryResult } from './core/query.ts'
-import { errorMessage } from './core/util.ts'
+import { CollectorError, errorMessage } from './core/util.ts'
 import { registerCollectorTools } from './tools.ts'
 import { createCollectorRpc } from './ui/rpc.ts'
+import { normalizeSources as normalizeSourcesImpl } from './core/settings.ts'
 import { DEFAULT_SOURCES } from './sources/templates.ts'
-import type { SourceConfig, SourceKind } from './sources/types.ts'
+import { createAdapter } from './sources/registry.ts'
+import type { SourceConfig } from './sources/types.ts'
 import type { Category } from './core/contract.ts'
 
 export const name = 'dsh-collector'
@@ -104,16 +106,29 @@ function resolveDataDir(config: CollectorConfig): string {
 }
 
 function normalizeSources(value: SourceConfig[]): SourceConfig[] {
-  return (Array.isArray(value) ? value : []).map(source => ({
-    ...source,
-    kind: source.kind as SourceKind,
-    category: source.category as Category,
-    enabled: source.enabled === true,
-    rules: Array.isArray(source.rules) ? source.rules : [],
-  }))
+  return normalizeSourcesImpl(value).sources
 }
 
-function settingsOf(config: CollectorConfig): CollectorSettings {
+/**
+ * 来源配置归一化，并把告警打到日志。
+ *
+ * settingsOf 每次读配置都会跑一遍归一化，但告警按「内容」去重，
+ * 同一句告警在整个插件生命周期里只输出一次 —— 否则定时器每 15 分钟 tick 一次就刷一遍。
+ */
+function makeSourceNormalizer(logger: Logger): (value: SourceConfig[]) => SourceConfig[] {
+  const seen = new Set<string>()
+  return (value: SourceConfig[]): SourceConfig[] => {
+    const { sources, warnings } = normalizeSourcesImpl(value)
+    for (const warning of warnings) {
+      if (seen.has(warning)) continue
+      seen.add(warning)
+      logger.warn(`[collector] 来源配置：${warning}`)
+    }
+    return sources
+  }
+}
+
+function settingsOf(config: CollectorConfig, normalize = normalizeSources): CollectorSettings {
   const byCategory = read<Partial<Record<Category, number>>>(config.archiveRetentionByCategory as VolatileLike<Partial<Record<Category, number>>>, {})
   return {
     enabled: read(config.enabled, false),
@@ -125,7 +140,7 @@ function settingsOf(config: CollectorConfig): CollectorSettings {
     archiveRetentionDays: read(config.archiveRetentionDays, 90),
     maxBodyBytes: read(config.maxBodyBytes, 20 * 1024 * 1024),
     archiveRetentionByCategory: byCategory && typeof byCategory === 'object' ? byCategory : {},
-    sources: normalizeSources(read(config.sources, [])),
+    sources: normalize(read(config.sources, [])),
   }
 }
 
@@ -158,6 +173,7 @@ interface CredentialsLike {
 
 export function apply(ctx: Context, config: CollectorConfig): void {
   const logger = loggerOf(ctx)
+  const normalizeSourcesWithLog = makeSourceNormalizer(logger)
   const dataDir = resolveDataDir(config)
   const controller = new AbortController()
   let disposed = false
@@ -195,11 +211,12 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   }
 
   const runtime = {
-    settings: () => settingsOf(config),
+    settings: () => settingsOf(config, normalizeSourcesWithLog),
     dataDir,
     logger,
     resolveSecret,
     describeSecret,
+    createAdapter,
   }
 
   ctx.effect(() => () => {
@@ -285,7 +302,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   function startScheduler(engine: CollectorEngine): void {
     const scheduleNext = (): void => {
       if (disposed) return
-      const settings = settingsOf(config)
+      const settings = settingsOf(config, normalizeSourcesWithLog)
       const minutes = settings.enabled && settings.intervalMinutes > 0 ? settings.intervalMinutes : 0
       const delayMs = (minutes > 0 ? minutes : 15) * 60_000
       timer = setTimeout(tick, delayMs)
@@ -293,7 +310,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     }
     const tick = async (): Promise<void> => {
       if (disposed) return
-      const settings = settingsOf(config)
+      const settings = settingsOf(config, normalizeSourcesWithLog)
       if (!settings.enabled || settings.intervalMinutes <= 0) {
         scheduleNext()
         return
@@ -306,7 +323,12 @@ export function apply(ctx: Context, config: CollectorConfig): void {
       try {
         await engine.collect({ trigger: 'schedule', signal: controller.signal })
       } catch (error) {
-        logger.warn(`[collector] 定时采集失败：${errorMessage(error)}`)
+        // 引擎层的互斥是权威锁：手动采集正在跑时定时任务被拒是正常安排，静默跳过即可，不算失败。
+        if (error instanceof CollectorError && error.code === 'COLLECTOR_BUSY') {
+          logger.debug('[collector] 定时采集跳过：已有任务在运行')
+        } else {
+          logger.warn(`[collector] 定时采集失败：${errorMessage(error)}`)
+        }
       } finally {
         running = false
         scheduleNext()

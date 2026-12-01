@@ -156,6 +156,25 @@ if (process.argv.includes('--test')) {
     })
   }
   console.log(`built tests: ${(await readdir(testDir)).filter(name => name.endsWith('.mjs')).join(', ')}`)
+
+  // 性能测量脚本：`bench/<name>.ts` → `bench/<name>.mjs`。
+  // 单独放 bench/ 而不是 scripts/ —— scripts/ 下是手工维护的 .mjs 源文件，
+  // 混进构建产物会让人分不清哪个能改、哪个是生成的。
+  const benchDir = join(root, 'bench')
+  if (await exists(benchDir)) {
+    for (const name of await readdir(benchDir)) {
+      if (!name.endsWith('.ts')) continue
+      await build({
+        ...shared,
+        entryPoints: [join(benchDir, name)],
+        outfile: join(benchDir, name.replace(/\.ts$/, '.mjs')),
+        platform: 'node',
+        format: 'esm',
+        target: 'node20',
+        external: ['@deepseek-ai/cordis'],
+      })
+    }
+  }
 }
 
 console.log(`built ${packageJson.name}@${packageJson.version}: ${join(outDir, 'index.js')}, ${join(outDir, 'client.js')}`)

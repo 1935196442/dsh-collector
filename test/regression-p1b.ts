@@ -114,7 +114,11 @@ const adapter = createHttpJsonAdapter({
 } as never)
 
 function parse(payload: unknown) {
-  return adapter.parse(Buffer.from(JSON.stringify(payload), 'utf8'))
+  // ParseContext 是改造后新增的必填参数。这里给一个固定 fetchedAt，
+  // 让解析结果的时间基准可复现（不依赖当前时钟）。
+  return adapter.parse(Buffer.from(JSON.stringify(payload), 'utf8'), {
+    fetchedAt: '2026-11-30T00:00:00.000Z',
+  })
 }
 
 const badFields: Array<[string, unknown]> = [

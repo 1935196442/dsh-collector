@@ -6,7 +6,7 @@
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
-import type { FetchContext, ParseContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, ParseContext, RawFetch, SourceAdapter, BinanceSource } from './types.ts'
 import { USER_AGENT, clampLimit, inWindow, isoFromMs, toNumber } from './shared.ts'
 
 const ENDPOINT = 'https://api.binance.com/api/v3/klines'
@@ -24,7 +24,7 @@ function quoteAsset(symbol: string): string {
   return upper.slice(-4)
 }
 
-export function createBinanceAdapter(source: SourceConfig): SourceAdapter {
+export function createBinanceAdapter(source: BinanceSource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {

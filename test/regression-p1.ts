@@ -168,7 +168,7 @@ function sampleResult(symbol = 'BTCUSDT'): QueryResult {
   const dir = await tempDir()
   try {
     const store = new FileStore({ root: dir })
-    const queues = (store as unknown as { queues: Map<string, unknown> }).queues
+    const queues = store.queuesMap
     assert.ok(queues instanceof Map, 'store 应使用 Map 管理串行队列')
 
     const lock = store as unknown as {
@@ -195,7 +195,7 @@ function sampleResult(symbol = 'BTCUSDT'): QueryResult {
   const dir = await tempDir()
   try {
     const store = new FileStore({ root: dir })
-    const queues = (store as unknown as { queues: Map<string, unknown> }).queues
+    const queues = store.queuesMap
     const lock = store as unknown as {
       withLock<T>(name: string, task: () => Promise<T>): Promise<T>
     }

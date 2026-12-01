@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
-import type { FetchContext, ParseContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, ParseContext, RawFetch, SourceAdapter, EmNewsSource } from './types.ts'
 import { EM_REFERER, USER_AGENT, clampLimit, inWindow } from './shared.ts'
 
 const ENDPOINT = 'https://np-listapi.eastmoney.com/comm/web/getNewsByColumns'
@@ -30,7 +30,7 @@ function traceId(): string {
   return `trace-${Date.now()}-${randomBytes(3).toString('hex')}`
 }
 
-export function createEmNewsAdapter(source: SourceConfig): SourceAdapter {
+export function createEmNewsAdapter(source: EmNewsSource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {

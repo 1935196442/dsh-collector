@@ -6,7 +6,7 @@
 import type { CollectorEngine } from '../core/collector.ts'
 import { buildCsv, buildJson } from '../core/export.ts'
 import type { QueryInput } from '../core/query.ts'
-import { errorMessage } from '../core/util.ts'
+import { CollectorError, errorMessage } from '../core/util.ts'
 
 export interface UiRpcDeps {
   engine: () => Promise<CollectorEngine>
@@ -131,6 +131,11 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
     } catch (error) {
       if (signal?.aborted) throw error
       deps.logger.warn(`[collector] 采集台接口 ${endpoint} 失败：${errorMessage(error)}`)
+      // 并发冲突是页面上的正常情形（用户连点、定时任务撞上手动触发），给独立错误码让前端安静提示，
+      // 而不是和其它失败一样弹红条、还写一条 warn 日志。
+      if (error instanceof CollectorError && error.code === 'COLLECTOR_BUSY') {
+        return failure('busy', error.message)
+      }
       return failure('failed', errorMessage(error))
     }
   }

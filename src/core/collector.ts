@@ -19,10 +19,11 @@ import {
   type CredentialStatus, type SelfcheckCheck, type SelfcheckReport, type SourceStatus, type StatusAlert, type StatusReport,
 } from './report.ts'
 import { FileStore } from './store.ts'
+import type { SourceAdapter, SourceConfig } from '../sources/types.ts'
+// 只为「运行时没注入工厂」的兜底路径保留；正常装配由 index.ts 注入，core 与 sources 无静态耦合。
 import { createAdapter } from '../sources/registry.ts'
-import type { SourceConfig } from '../sources/types.ts'
 import {
-  ensureDir, errorMessage, newExecId, nowIso, removeTree,
+  CollectorError, ensureDir, errorMessage, newExecId, nowIso, removeTree,
 } from './util.ts'
 
 export interface Logger {
@@ -54,6 +55,13 @@ export interface EngineRuntime {
   logger: Logger
   resolveSecret(ref: string): Promise<string | undefined>
   describeSecret?(ref: string): Promise<CredentialStatus>
+  /**
+   * 按配置构造来源适配器。
+   * 由装配层注入而不是在 core 里 import registry：core 只依赖 `sources/types` 的类型契约，
+   * 不依赖任何具体来源实现。加新来源不需要改 core，也就能拿假适配器单独测 core。
+   * 缺省时回落到内置 registry，仅为兼容既有测试装配。
+   */
+  createAdapter?(source: SourceConfig): SourceAdapter
 }
 
 export interface CollectInput {
@@ -73,6 +81,8 @@ export type {
 
 export class CollectorEngine {
   private disposed = false
+  /** 正在跑的实采任务；同一时刻只允许一个，见 collect() 的说明。 */
+  private inFlight: Promise<ExecutionRecord> | undefined
 
   private constructor(
     private readonly runtime: EngineRuntime,
@@ -95,12 +105,49 @@ export class CollectorEngine {
     return this.runtime.dataDir
   }
 
+  /** 当前是否有实采任务在跑（重放不算，它不写归档也不发请求）。 */
+  get busy(): boolean {
+    return this.inFlight !== undefined
+  }
+
+  /** 适配器工厂：装配层注入优先，缺省回落到内置 registry。 */
+  private adapterFor(source: SourceConfig): SourceAdapter {
+    return this.runtime.createAdapter
+      ? this.runtime.createAdapter(source)
+      : createAdapter(source)
+  }
+
   // ---- 采集 ---------------------------------------------------------------
 
+  /**
+   * 触发一次实采。
+   *
+   * 同一时刻只允许一个实采任务：`index.ts` 的调度器有 `running` 标志，但那只护住了调度器自己，
+   * collector_run 工具、RPC 的 run 接口、以及外部插件透过 collector 服务都能并发打进来。
+   * 两个任务并发会互相踩：同一来源的 sourceState 后写覆盖先写，归档清理重复执行，
+   * 幂等落库在同一 naturalKey 上抢锁后被误判成失败。
+   *
+   * 用已存 Promise 而不是布尔标志：锁的归属和任务的归属是同一个对象，不存在「标志被清掉却还在跑」
+   * 的中间态；`finally` 里清锁，抛错、取消、正常结束都走同一条出口。
+   */
   async collect(input: CollectInput): Promise<ExecutionRecord> {
+    if (this.disposed) throw new CollectorError('COLLECTOR_DISPOSED', '采集引擎已卸载，请重新加载插件')
+    if (this.inFlight) {
+      throw new CollectorError('COLLECTOR_BUSY', '已有采集任务在运行，请等它结束后再试')
+    }
+    const task = this.runCollect(input)
+    this.inFlight = task
+    try {
+      return await task
+    } finally {
+      this.inFlight = undefined
+    }
+  }
+
+  private async runCollect(input: CollectInput): Promise<ExecutionRecord> {
     const settings = this.runtime.settings()
     if (!settings.enabled && input.trigger !== 'replay') {
-      throw new Error('采集已暂停：请在“插件 → 采集插件 → 配置”中启用采集')
+      throw new CollectorError('COLLECTOR_PAUSED', '采集已暂停：请在“插件 → 采集插件 → 配置”中启用采集')
     }
     const to = input.to ?? new Date()
     const from = input.from ?? new Date(to.getTime() - 86_400_000)
@@ -178,7 +225,9 @@ export class CollectorEngine {
     options: { from: Date; to: Date; signal?: AbortSignal; maxItemsPerSource?: number },
   ): Promise<SourceExecution> {
     const startedAt = nowIso()
-    const adapter = createAdapter(source)
+    // 适配器在 try 里构造而不是外面：构造失败（未知 kind、来源实现有 bug）同样算「该来源失败」。
+    // 放在 try 外面会让异常冒到 runAll，整次采集一条来源记录都记不上，执行记录还停在 running。
+    let adapter: SourceAdapter | undefined
     const record: SourceExecution = {
       sourceId: source.id,
       category: source.category,
@@ -192,6 +241,7 @@ export class CollectorEngine {
     exec.sources.push(record)
 
     try {
+      adapter = this.adapterFor(source)
       if (options.signal?.aborted) throw new Error('任务已取消')
       const raw = await adapter.fetchRange({
         from: options.from,
@@ -264,7 +314,7 @@ export class CollectorEngine {
   private async ingest(
     exec: ExecutionRecord,
     source: SourceConfig,
-    candidates: ReturnType<ReturnType<typeof createAdapter>['parse']>,
+    candidates: ReturnType<SourceAdapter['parse']>,
     archiveId: string,
     signal?: AbortSignal,
   ): Promise<{ written: number; rejected: number; suspicious: number; latestObservedAt?: string; latestPeriod?: string }> {
@@ -385,6 +435,17 @@ export class CollectorEngine {
 
   async executions(limit = 20): Promise<ExecutionRecord[]> {
     return await this.store.listExecutions(limit)
+  }
+
+  /**
+   * 清空全部数据。
+   *
+   * 注意这里**不需要**再做别的清理：事实级索引 `facts/index.ndjson` 就在数据目录里，
+   * 随 `store.reset()` 一起被删掉；查询路径也没有进程内缓存。以前这里还得手动清
+   * 一次 TTL 缓存，否则刚清空的数据会在页面上又冒出来，现在那种失效模式已不存在。
+   */
+  async reset(): Promise<void> {
+    await this.store.reset()
   }
 
   // ---- 查询 ---------------------------------------------------------------
@@ -535,7 +596,7 @@ export class CollectorEngine {
           continue
         }
         try {
-          const adapter = createAdapter(source)
+          const adapter = this.adapterFor(source)
           if (!adapter.probe) {
             checks.push({ id: `source.${source.id}`, status: 'warn', detail: '该来源没有连通性检查' })
             continue
@@ -575,7 +636,7 @@ export class CollectorEngine {
     const settings = this.runtime.settings()
     const source = settings.sources.find(item => item.id === stored.meta.sourceId)
     if (!source) throw new Error(`归档 ${archiveId} 的来源 ${stored.meta.sourceId} 已不在配置中`)
-    const adapter = createAdapter(source)
+    const adapter = this.adapterFor(source)
     const candidates = adapter.parse(stored.body, { fetchedAt: stored.meta.fetchedAt })
 
     const exec: ExecutionRecord = {

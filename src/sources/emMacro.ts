@@ -6,7 +6,7 @@
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
-import type { FetchContext, ParseContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, ParseContext, RawFetch, SourceAdapter, EmMacroSource } from './types.ts'
 import { EM_REFERER, USER_AGENT, clampLimit, inWindow } from './shared.ts'
 
 const ENDPOINT = 'https://datacenter-web.eastmoney.com/api/data/v1/get'
@@ -26,7 +26,7 @@ function numericIfPossible(value: unknown): unknown {
   return Number.isFinite(n) ? n : value
 }
 
-export function createEmMacroAdapter(source: SourceConfig): SourceAdapter {
+export function createEmMacroAdapter(source: EmMacroSource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {

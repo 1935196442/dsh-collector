@@ -1,0 +1,209 @@
+/**
+ * 数据浏览的子区块：筛选栏、序列卡片、新闻时间线、明细表+分页。
+ * 只负责渲染给定的数据，查询与状态留在 DataBrowse 里。
+ */
+
+import { CANDLE_DOWN_COLOR, CANDLE_UP_COLOR, fmtNumber, fmtTime, pctChange, type SeriesGroup } from './model.ts'
+import { LineChart, Sparkline } from './charts.tsx'
+import type { Translate } from '../locales.ts'
+
+export const CATEGORIES = ['market', 'news', 'macro', 'holdings', 'derivatives'] as const
+export const DAY_OPTIONS = [1, 7, 30, 90]
+export const LIMIT_OPTIONS = [50, 100, 200, 500]
+export const PAGE_SIZE = 20
+
+export interface BrowseFilters {
+  category: string
+  symbol: string
+  source: string
+  days: number
+  limit: number
+}
+
+export function FilterBar(props: {
+  t: Translate
+  value: BrowseFilters
+  loading: boolean
+  onChange: (patch: Partial<BrowseFilters>) => void
+  onSubmit: () => void
+}) {
+  const { t, value, loading, onChange, onSubmit } = props
+  return (
+    <div className="browse-filters">
+      <label className="browse-field">
+        <span>{t('browse.filter.category')}</span>
+        <select value={value.category} onChange={event => onChange({ category: event.target.value })}>
+          <option value="">{t('browse.category.all')}</option>
+          {CATEGORIES.map(item => (
+            <option key={item} value={item}>{t(`browse.category.${item}`)}</option>
+          ))}
+        </select>
+      </label>
+      <label className="browse-field">
+        <span>{t('browse.filter.symbol')}</span>
+        <input value={value.symbol} placeholder="BTCUSDT" onChange={event => onChange({ symbol: event.target.value })} />
+      </label>
+      <label className="browse-field">
+        <span>{t('browse.filter.source')}</span>
+        <input value={value.source} placeholder="source-id" onChange={event => onChange({ source: event.target.value })} />
+      </label>
+      <label className="browse-field">
+        <span>{t('browse.filter.days')}</span>
+        <select value={value.days} onChange={event => onChange({ days: Number(event.target.value) })}>
+          {DAY_OPTIONS.map(item => <option key={item} value={item}>{item}</option>)}
+        </select>
+      </label>
+      <label className="browse-field">
+        <span>{t('browse.filter.limit')}</span>
+        <select value={value.limit} onChange={event => onChange({ limit: Number(event.target.value) })}>
+          {LIMIT_OPTIONS.map(item => <option key={item} value={item}>{item}</option>)}
+        </select>
+      </label>
+      <button className="dcx-btn dcx-btn-primary" type="button" disabled={loading} onClick={onSubmit}>
+        {loading ? t('browse.loading') : t('browse.query')}
+      </button>
+    </div>
+  )
+}
+
+export function SeriesCard(props: { t: Translate; group: SeriesGroup }) {
+  const { t, group } = props
+  const points = group.points
+  const latest = points[points.length - 1]?.value ?? null
+  const prev = points.length > 1 ? points[points.length - 2]?.value ?? null : null
+  const change = pctChange(latest, prev)
+  const changeTone = change === null ? 'flat' : change >= 0 ? 'up' : 'down'
+  const lineColor = changeTone === 'up'
+    ? CANDLE_UP_COLOR
+    : changeTone === 'down' ? CANDLE_DOWN_COLOR : 'rgba(127,127,137,.7)'
+
+  return (
+    <section className="browse-card">
+      <div className="browse-card-head">
+        <h2>{group.label}{group.unit ? ` · ${group.unit}` : ''}</h2>
+        <div className="browse-card-stats">
+          <span className="browse-card-latest">{fmtNumber(latest)}</span>
+          <span className={`browse-change browse-change-${changeTone}`}>
+            {change === null ? t('browse.flat') : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}
+          </span>
+          <Sparkline points={points} />
+        </div>
+      </div>
+      {points.length > 1 && <LineChart points={points} color={lineColor} />}
+      {points.length === 1 && <p className="dcx-muted">{t('browse.singlePoint')}</p>}
+    </section>
+  )
+}
+
+export interface NewsRow {
+  id: string
+  title: string
+  media: string
+  time?: string
+}
+
+export function NewsTimeline(props: { t: Translate; rows: NewsRow[] }) {
+  const { t, rows } = props
+  if (rows.length === 0) return null
+  return (
+    <section className="browse-card">
+      <div className="browse-card-head"><h2>{t('browse.timeline')}</h2></div>
+      <ol className="browse-timeline">
+        {rows.map(row => (
+          <li className="browse-timeline-item" key={row.id}>
+            <span className="browse-timeline-dot" />
+            <div className="browse-timeline-main">
+              <span className="browse-timeline-title" title={row.title}>{row.title}</span>
+              <span className="browse-timeline-meta">
+                <span className="dcx-mono">{fmtTime(row.time)}</span>
+                <span className="dcx-tag">{row.media}</span>
+              </span>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </section>
+  )
+}
+
+export interface TableRow {
+  factId: string
+  category: string
+  sourceId: string
+  symbol?: string
+  observedAt?: string
+  period?: string
+  qualityStatus: 'ok' | 'suspicious'
+  fields: Record<string, unknown>
+}
+
+export function FactTable(props: {
+  t: Translate
+  rows: TableRow[]
+  total: number
+  page: number
+  pageCount: number
+  expanded: Record<string, boolean>
+  onToggle: (factId: string) => void
+  onPage: (page: number) => void
+}) {
+  const { t, rows, total, page, pageCount, expanded, onToggle, onPage } = props
+  return (
+    <section className="browse-card">
+      <div className="browse-card-head">
+        <h2>{t('browse.table')}</h2>
+        <span className="dcx-muted">{total}</span>
+      </div>
+      <div className="browse-table">
+        <div className="browse-row browse-row-head">
+          <div className="browse-cell">{t('col.category')}</div>
+          <div className="browse-cell">{t('col.sourceId')}</div>
+          <div className="browse-cell">{t('col.symbol')}</div>
+          <div className="browse-cell">{t('col.observedAt')}</div>
+          <div className="browse-cell">{t('col.period')}</div>
+          <div className="browse-cell">{t('col.quality')}</div>
+        </div>
+        {rows.map(row => {
+          const suspicious = row.qualityStatus === 'suspicious'
+          const isOpen = !!expanded[row.factId]
+          return (
+            <div className="browse-row" key={row.factId}>
+              <div className="browse-cell"><span className="dcx-tag">{row.category}</span></div>
+              <div className="browse-cell"><span className="dcx-mono">{row.sourceId}</span></div>
+              <div className="browse-cell"><span className="dcx-mono">{row.symbol ?? '—'}</span></div>
+              <div className="browse-cell"><span className="dcx-mono">{fmtTime(row.observedAt)}</span></div>
+              <div className="browse-cell"><span className="dcx-mono">{row.period ?? '—'}</span></div>
+              <div className="browse-cell">
+                <span className={`dcx-badge ${suspicious ? 'dcx-bad' : 'dcx-ok'}`} data-quality={row.qualityStatus}>
+                  {t(`quality.${row.qualityStatus}`)}
+                </span>
+              </div>
+              <button className="browse-expand" type="button" onClick={() => onToggle(row.factId)}>
+                {isOpen ? t('browse.table.collapse') : t('browse.table.expand')}
+              </button>
+              {isOpen && (
+                <div className="browse-fields">
+                  {Object.entries(row.fields).map(([key, value]) => (
+                    <span className="browse-field-item" key={key}>
+                      <code>{key}</code><span>{typeof value === 'object' ? JSON.stringify(value) : String(value)}</span>
+                    </span>
+                  ))}
+                  {Object.keys(row.fields).length === 0 && <span className="dcx-muted">{t('browse.noSeries')}</span>}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="browse-pager">
+        <button type="button" className="dcx-btn dcx-btn-sm" disabled={page <= 0} onClick={() => onPage(page - 1)}>
+          {t('browse.table.prev')}
+        </button>
+        <span className="dcx-muted">{t('browse.table.page', { page: page + 1, pages: pageCount })}</span>
+        <button type="button" className="dcx-btn dcx-btn-sm" disabled={page >= pageCount - 1} onClick={() => onPage(page + 1)}>
+          {t('browse.table.next')}
+        </button>
+      </div>
+    </section>
+  )
+}

@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { CandidateFact } from '../core/contract.ts'
-import type { FetchContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, RawFetch, SourceAdapter, DemoSource } from './types.ts'
 
 interface DemoFixture {
   symbol?: string
@@ -50,7 +50,7 @@ export function demoFixturePath(): string {
   return fileURLToPath(CANDIDATES[0])
 }
 
-export function createDemoAdapter(source: SourceConfig): SourceAdapter {
+export function createDemoAdapter(source: DemoSource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {

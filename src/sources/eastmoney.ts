@@ -6,7 +6,7 @@
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
-import type { FetchContext, ParseContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, ParseContext, RawFetch, SourceAdapter, EastmoneySource } from './types.ts'
 import { EM_REFERER, USER_AGENT, clampLimit, inPeriodWindow, toNumber } from './shared.ts'
 
 const ENDPOINT = 'https://push2his.eastmoney.com/api/qt/stock/kline/get'
@@ -81,7 +81,7 @@ function tickSessionMs(date: string, klt: number, spanMs: number): { start: numb
   return { start, end: start + spanMs - 1 }
 }
 
-export function createEastmoneyAdapter(source: SourceConfig): SourceAdapter {
+export function createEastmoneyAdapter(source: EastmoneySource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {

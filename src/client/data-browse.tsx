@@ -2,47 +2,38 @@
  * 「数据浏览」面板：按契约 §3 的 QueryInput/QueryResult 查询事实，
  * 用原生 Canvas + 内联 SVG/HTML 渲染 K 线、折线、数据卡片、新闻时间线与明细表。
  * 不引入任何图表库；绘图上下文在测试/无 Canvas 环境下整体空安全跳过。
+ *
+ * 结构：
+ * - core/queryContract.ts  契约形状（**唯一一份**，前端只 `import type`）
+ * - browse/model.ts        绘图用纯函数 + `FactLike`（QueryFactView 的结构化子集）
+ * - browse/charts.tsx      Canvas 绘图与三个图表组件
+ * - browse/sections.tsx    筛选栏、序列卡片、时间线、明细表
+ * - 本文件只保留查询状态与装配
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CANDLE_DOWN_COLOR, CANDLE_UP_COLOR, factTime, ohlcOf, seriesValue, type Candle, type FactLike, type SeriesGroup } from './browse/model.ts'
+import { CandleChart } from './browse/charts.tsx'
+import {
+  FilterBar, FactTable, NewsTimeline, PAGE_SIZE, SeriesCard,
+  type BrowseFilters, type NewsRow, type TableRow,
+} from './browse/sections.tsx'
 import { getTranslate, type Translate } from './locales.ts'
 
-// ---- 契约形状（docs/v2-接口契约.md §3），字段一一对应，不自造字段 -------------
+// 绘图纯函数统一从 browse/model.ts 再导出，既有引用路径保持不变。
+export {
+  CANDLE_DOWN_COLOR, CANDLE_UP_COLOR, candleColor, candleTone, computeRange,
+  fmtNumber, fmtShort, fmtTime, ohlcOf, pctChange, seriesValue, toFiniteNumber,
+} from './browse/model.ts'
+export type { Candle, SeriesGroup, SeriesPoint } from './browse/model.ts'
 
-export interface QueryQuality {
-  status: 'ok' | 'suspicious'
-  rules: string[]
-}
-
-export interface QueryFactView {
-  factId: string
-  revision: number
-  category: string
-  sourceId: string
-  symbol?: string
-  unit?: string
-  naturalKey: string
-  observedAt?: string
-  period?: string
-  publishedAt?: string
-  collectedAt: string
-  ingestedAt: string
-  rawArchiveId: string
-  quality: QueryQuality
-  fields: Record<string, unknown>
-}
-
-export interface QueryResult {
-  generatedAt: string
-  filters: Record<string, unknown>
-  total: number
-  returned: number
-  truncated: boolean
-  order: 'asc' | 'desc'
-  fields: string[]
-  quality: { ok: number; suspicious: number; sources: string[]; spanFrom?: string; spanTo?: string }
-  facts: QueryFactView[]
-}
+// ---- 契约形状（docs/v2-接口契约.md §3）--------------------------------------
+//
+// 从 core/queryContract.ts 引用**唯一一份**定义，不再在这里手抄。
+// 手抄副本已经漂移过三处：category 退化成 string、filters 退化成 Record、source 整个缺失。
+// `import type` 在构建时被擦除，不会把 Node 依赖带进浏览器 bundle。
+import type { QueryResult } from '../core/queryContract.ts'
+export type { QueryFactView, QueryPath, QueryQuality, QueryResult } from '../core/queryContract.ts'
 
 interface RpcResult<T> {
   ok: boolean
@@ -59,324 +50,13 @@ export interface DataBrowseProps {
   t?: Translate
 }
 
-// ---- 配色：中国股市惯例，涨红跌绿 ------------------------------------------
-
-export const CANDLE_UP_COLOR = '#e04b4b'
-export const CANDLE_DOWN_COLOR = '#2fa36b'
-
-// ---- 纯函数工具（导出供离线单测，不依赖 DOM/Canvas） ------------------------
-
-/** 取有限数值；非数值、NaN、Infinity 一律返回 null。 */
-export function toFiniteNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  return null
-}
-
-/** K 线阴阳：收 ≥ 开 为上涨（红），否则下跌（绿）。 */
-export function candleTone(open: number, close: number): 'up' | 'down' {
-  return close >= open ? 'up' : 'down'
-}
-
-export function candleColor(open: number, close: number): string {
-  return candleTone(open, close) === 'up' ? CANDLE_UP_COLOR : CANDLE_DOWN_COLOR
-}
-
-/**
- * 相对前值涨跌幅（百分比）。前值缺失/为 0、单点、latest 缺失都返回 null，
- * 调用方据此走“持平/单点”展示，绝不除零。
- */
-export function pctChange(latest: number | null, prev: number | null): number | null {
-  if (latest === null || prev === null) return null
-  if (!Number.isFinite(latest) || !Number.isFinite(prev)) return null
-  if (prev === 0) return null
-  return ((latest - prev) / prev) * 100
-}
-
-/** 数值序列的最小/最大范围；空序列给 null；单点向两侧各扩 1 避免压成一条线。 */
-export function computeRange(values: number[]): { min: number; max: number } | null {
-  if (values.length === 0) return null
-  let min = Infinity
-  let max = -Infinity
-  for (const value of values) {
-    if (!Number.isFinite(value)) continue
-    if (value < min) min = value
-    if (value > max) max = value
-  }
-  if (!Number.isFinite(min) || !Number.isFinite(max)) return null
-  if (min === max) {
-    const pad = Math.abs(min) * 0.05 || 1
-    min -= pad
-    max += pad
-  }
-  return { min, max }
-}
-
-/** 一条事实是否带完整 OHLC 且四个值都是有限数值。 */
-export function ohlcOf(fact: QueryFactView): { open: number; high: number; low: number; close: number } | null {
-  const open = toFiniteNumber(fact.fields.open)
-  const high = toFiniteNumber(fact.fields.high)
-  const low = toFiniteNumber(fact.fields.low)
-  const close = toFiniteNumber(fact.fields.close)
-  if (open === null || high === null || low === null || close === null) return null
-  return { open, high, low, close }
-}
-
-/** 折线序列取值：优先 close，其次 value（宏观指标/指数）。 */
-export function seriesValue(fact: QueryFactView): number | null {
-  return toFiniteNumber(fact.fields.close) ?? toFiniteNumber(fact.fields.value)
-}
-
-function fmtNumber(value: number | null): string {
-  if (value === null || !Number.isFinite(value)) return '—'
-  return value.toFixed(value >= 1000 || value <= -1000 ? 2 : 4)
-}
-
-function fmtTime(iso?: string): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return '—'
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-function fmtShort(iso?: string): string {
-  if (!iso) return ''
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso.slice(0, 16)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-function factTime(fact: QueryFactView): string {
-  return fact.observedAt ?? fact.publishedAt ?? fact.collectedAt ?? ''
-}
-
-interface Candle {
-  time: string
-  open: number
-  high: number
-  low: number
-  close: number
-}
-
-interface SeriesPoint {
-  time: string
-  value: number
-}
-
-interface SeriesGroup {
-  key: string
-  label: string
-  unit?: string
-  points: SeriesPoint[]
-}
-
-const CATEGORIES = ['market', 'news', 'macro', 'holdings', 'derivatives'] as const
-const DAY_OPTIONS = [1, 7, 30, 90]
-const LIMIT_OPTIONS = [50, 100, 200, 500]
-const PAGE_SIZE = 20
-
-// ---- Canvas 上下文准备：DPR 缩放 + 空安全 ---------------------------------
-
-interface PreparedCanvas {
-  ctx: CanvasRenderingContext2D
-  width: number
-  height: number
-  dpr: number
-}
-
-function prepareCanvas(
-  canvas: HTMLCanvasElement | null,
-  fallbackWidth: number,
-  height: number,
-): PreparedCanvas | null {
-  if (!canvas) return null
-  if (typeof canvas.getContext !== 'function') return null
-  let ctx: CanvasRenderingContext2D | null
-  try {
-    ctx = canvas.getContext('2d')
-  } catch {
-    return null
-  }
-  if (!ctx || typeof ctx !== 'object') return null
-
-  const measured = typeof canvas.clientWidth === 'number' && canvas.clientWidth > 0
-    ? canvas.clientWidth
-    : fallbackWidth
-  const width = Number.isFinite(measured) && measured > 0 ? Math.floor(measured) : fallbackWidth
-  const dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-    ? Math.min(2, window.devicePixelRatio)
-    : 1
-
-  try {
-    canvas.width = Math.floor(width * dpr)
-    canvas.height = Math.floor(height * dpr)
-    if (typeof canvas.style === 'object' && canvas.style !== null) {
-      canvas.style.width = `${width}px`
-      canvas.style.height = `${height}px`
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, width, height)
-  } catch {
-    return null
-  }
-  return { ctx, width, height, dpr }
-}
-
-// ---- 绘图：K 线 -----------------------------------------------------------
-
-function drawCandles(ctx: CanvasRenderingContext2D, candles: Candle[], width: number, height: number): void {
-  const range = computeRange(candles.map(c => Math.max(c.high, c.low)))
-  if (!range) return
-
-  const padTop = 18
-  const padBottom = 22
-  const padX = 10
-  const plotW = Math.max(1, width - padX * 2)
-  const plotH = Math.max(1, height - padTop - padBottom)
-  const span = range.max - range.min || 1
-  const y = (value: number) => padTop + ((range.max - value) / span) * plotH
-
-  const n = candles.length
-  const slot = plotW / Math.max(1, n)
-  const bodyW = Math.max(2, Math.min(14, slot * 0.6))
-
-  let highest = -Infinity
-  let lowest = Infinity
-  let latest = candles[n - 1]
-
-  candles.forEach((candle, index) => {
-    if (candle.high > highest) highest = candle.high
-    if (candle.low < lowest) lowest = candle.low
-    const x = padX + slot * index + slot / 2
-    const tone = candleTone(candle.open, candle.close)
-    const color = tone === 'up' ? CANDLE_UP_COLOR : CANDLE_DOWN_COLOR
-    try {
-      ctx.strokeStyle = color
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(x, y(candle.high))
-      ctx.lineTo(x, y(candle.low))
-      ctx.stroke()
-
-      const top = y(Math.max(candle.open, candle.close))
-      const bottom = y(Math.min(candle.open, candle.close))
-      ctx.fillStyle = color
-      ctx.fillRect(x - bodyW / 2, top, bodyW, Math.max(1, bottom - top))
-    } catch {
-      // 桩环境缺少 2d 方法时静默跳过，不影响页面其余部分。
-    }
-  })
-
-  // 右侧/顶部标注：最高、最低、最新收盘。
-  try {
-    ctx.font = '10px ui-monospace, Menlo, Consolas, monospace'
-    ctx.fillStyle = 'rgba(127,127,137,.85)'
-    ctx.fillText(`H ${fmtNumber(highest)}`, padX, 12)
-    ctx.fillText(`L ${fmtNumber(lowest)}`, padX + plotW * 0.32, 12)
-    ctx.fillText(`C ${fmtNumber(latest.close)}`, padX + plotW * 0.62, 12)
-
-    // 时间轴刻度：首、中、尾三根。
-    ctx.fillStyle = 'rgba(127,127,137,.6)'
-    const tickIndexes = n <= 1 ? [0] : [0, Math.floor(n / 2), n - 1]
-    for (const index of tickIndexes) {
-      const x = padX + slot * index + slot / 2
-      ctx.fillText(fmtShort(candles[index].time), Math.min(x - 24, width - 56), height - 6)
-    }
-  } catch {
-    // 文本绘制在桩环境可能不可用，忽略。
-  }
-}
-
-// ---- 绘图：折线 -------------------------------------------------------------
-
-function drawLine(ctx: CanvasRenderingContext2D, points: SeriesPoint[], width: number, height: number, color: string): void {
-  const range = computeRange(points.map(p => p.value))
-  if (!range) return
-  const padTop = 10
-  const padBottom = 16
-  const padX = 8
-  const plotW = Math.max(1, width - padX * 2)
-  const plotH = Math.max(1, height - padTop - padBottom)
-  const span = range.max - range.min || 1
-  const x = (index: number) => padX + (points.length === 1 ? plotW / 2 : (index / (points.length - 1)) * plotW)
-  const y = (value: number) => padTop + ((range.max - value) / span) * plotH
-
-  try {
-    ctx.strokeStyle = color
-    ctx.lineWidth = 1.6
-    ctx.beginPath()
-    points.forEach((point, index) => {
-      if (index === 0) ctx.moveTo(x(index), y(point.value))
-      else ctx.lineTo(x(index), y(point.value))
-    })
-    ctx.stroke()
-    const last = points[points.length - 1]
-    ctx.fillStyle = color
-    ctx.beginPath()
-    ctx.arc(x(points.length - 1), y(last.value), 3, 0, Math.PI * 2)
-    ctx.fill()
-  } catch {
-    // 桩环境跳过。
-  }
-}
-
-// ---- 子组件 -----------------------------------------------------------------
-
-function CandleChart({ candles }: { candles: Candle[] }) {
-  const ref = useRef<HTMLCanvasElement | null>(null)
-  useEffect(() => {
-    const prepared = prepareCanvas(ref.current, 680, 220)
-    if (!prepared) return
-    drawCandles(prepared.ctx, candles, prepared.width, prepared.height)
-  }, [candles])
-  if (candles.length === 0) return null
-  return <canvas ref={ref} className="browse-canvas" data-kind="candles" aria-label="candles" />
-}
-
-function LineChart({ points, color }: { points: SeriesPoint[]; color: string }) {
-  const ref = useRef<HTMLCanvasElement | null>(null)
-  useEffect(() => {
-    const prepared = prepareCanvas(ref.current, 680, 160)
-    if (!prepared) return
-    drawLine(prepared.ctx, points, prepared.width, prepared.height, color)
-  }, [points, color])
-  if (points.length === 0) return null
-  return <canvas ref={ref} className="browse-canvas browse-canvas-line" data-kind="line" aria-label="line" />
-}
-
-function Sparkline({ points }: { points: SeriesPoint[] }) {
-  const ref = useRef<HTMLCanvasElement | null>(null)
-  useEffect(() => {
-    const prepared = prepareCanvas(ref.current, 96, 28)
-    if (!prepared) return
-    const last = points[points.length - 1]?.value ?? null
-    const first = points[0]?.value ?? null
-    const color = pctChange(last, first) === null
-      ? 'rgba(127,127,137,.7)'
-      : (pctChange(last, first) as number) >= 0 ? CANDLE_UP_COLOR : CANDLE_DOWN_COLOR
-    drawLine(prepared.ctx, points, prepared.width, prepared.height, color)
-  }, [points])
-  if (points.length === 0) return null
-  return <canvas ref={ref} className="browse-spark" data-kind="sparkline" aria-label="sparkline" />
-}
-
 // ---- 主组件 -----------------------------------------------------------------
 
 export function DataBrowse(props: DataBrowseProps) {
   const t = props.t ?? getTranslate()
   const rpc = props.rpc
 
-  const [category, setCategory] = useState('')
-  const [symbol, setSymbol] = useState('')
-  const [source, setSource] = useState('')
-  const [days, setDays] = useState(7)
-  const [limit, setLimit] = useState(100)
-
+  const [filters, setFilters] = useState<BrowseFilters>({ category: '', symbol: '', source: '', days: 7, limit: 100 })
   const [result, setResult] = useState<QueryResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -398,17 +78,17 @@ export function DataBrowse(props: DataBrowseProps) {
     setError(null)
 
     const to = new Date()
-    const from = new Date(to.getTime() - days * 86_400_000)
+    const from = new Date(to.getTime() - filters.days * 86_400_000)
     const payload: Record<string, unknown> = {
       from: from.toISOString(),
       to: to.toISOString(),
-      limit,
+      limit: filters.limit,
       order: 'desc',
     }
-    if (category) payload.category = category
-    const symbolTrim = symbol.trim()
+    if (filters.category) payload.category = filters.category
+    const symbolTrim = filters.symbol.trim()
     if (symbolTrim) payload.symbol = symbolTrim
-    const sourceTrim = source.trim()
+    const sourceTrim = filters.source.trim()
     if (sourceTrim) payload.source = sourceTrim
 
     try {
@@ -426,24 +106,24 @@ export function DataBrowse(props: DataBrowseProps) {
     } finally {
       if (alive.current) setLoading(false)
     }
-  }, [rpc, category, symbol, source, days, limit, t])
+  }, [rpc, filters, t])
 
   useEffect(() => {
     void runQuery()
   }, [runQuery])
 
-  const facts = useMemo(() => result?.facts ?? [], [result])
+  const facts = result?.facts ?? []
 
   // 一个标的一根 K 线序列。不同标的的价格量级差几个数量级（BTC 五万级、个股十几块），
   // 混在同一个坐标系里会把小值全压成一条线，所以按 symbol + sourceId 分组，各自成图。
-  const candleSeries: Array<{ key: string; label: string; unit?: string; candles: Candle[] }> = useMemo(() => {
+  const candleSeries = useMemo(() => {
     const map = new Map<string, { key: string; label: string; unit?: string; candles: Candle[] }>()
     for (const fact of facts) {
-      const ohlc = ohlcOf(fact)
+      const ohlc = ohlcOf(fact as FactLike)
       if (!ohlc) continue
       const key = `${fact.symbol ?? ''}|${fact.sourceId}`
       const existing = map.get(key)
-      const candle: Candle = { time: factTime(fact) || fact.period || '', ...ohlc }
+      const candle: Candle = { time: factTime(fact as FactLike) || fact.period || '', ...ohlc }
       if (existing) existing.candles.push(candle)
       else {
         map.set(key, {
@@ -466,11 +146,11 @@ export function DataBrowse(props: DataBrowseProps) {
   const groups: SeriesGroup[] = useMemo(() => {
     const map = new Map<string, SeriesGroup>()
     for (const fact of facts) {
-      const value = seriesValue(fact)
+      const value = seriesValue(fact as FactLike)
       if (value === null) continue
       const key = fact.symbol || fact.category || fact.sourceId
       const existing = map.get(key)
-      const point: SeriesPoint = { time: factTime(fact), value }
+      const point = { time: factTime(fact as FactLike), value }
       if (existing) existing.points.push(point)
       else map.set(key, { key, label: fact.symbol ?? fact.category, unit: fact.unit, points: [point] })
     }
@@ -480,21 +160,47 @@ export function DataBrowse(props: DataBrowseProps) {
     return [...map.values()]
   }, [facts])
 
-  const news: QueryFactView[] = useMemo(() => {
+  const news: NewsRow[] = useMemo(() => {
     const rows = facts.filter(fact => fact.category === 'news' || typeof fact.fields.title === 'string')
-    return rows.sort((a, b) => {
-      const at = a.publishedAt ?? a.observedAt ?? ''
-      const bt = b.publishedAt ?? b.observedAt ?? ''
-      return bt.localeCompare(at)
-    })
+    return rows
+      .slice()
+      .sort((a, b) => {
+        const at = a.publishedAt ?? a.observedAt ?? ''
+        const bt = b.publishedAt ?? b.observedAt ?? ''
+        return bt.localeCompare(at)
+      })
+      .map(fact => ({
+        id: fact.factId,
+        title: String(fact.fields.title ?? fact.fields.summary ?? fact.naturalKey),
+        media: String(fact.fields.mediaName ?? fact.sourceId),
+        time: fact.publishedAt ?? fact.observedAt,
+      }))
   }, [facts])
 
-  const pageCount = Math.max(1, Math.ceil(facts.length / PAGE_SIZE))
+  const tableRows: TableRow[] = useMemo(
+    () => facts.map(fact => ({
+      factId: fact.factId,
+      category: fact.category,
+      sourceId: fact.sourceId,
+      symbol: fact.symbol,
+      observedAt: fact.observedAt,
+      period: fact.period,
+      qualityStatus: fact.quality?.status ?? 'ok',
+      fields: fact.fields,
+    })),
+    [facts],
+  )
+
+  const pageCount = Math.max(1, Math.ceil(tableRows.length / PAGE_SIZE))
   const safePage = Math.min(page, pageCount - 1)
-  const pageRows = facts.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE)
+  const pageRows = tableRows.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE)
 
   const toggleExpand = (factId: string) => {
     setExpanded(prev => ({ ...prev, [factId]: !prev[factId] }))
+  }
+
+  const patchFilters = (patch: Partial<BrowseFilters>) => {
+    setFilters(prev => ({ ...prev, ...patch }))
   }
 
   return (
@@ -503,40 +209,13 @@ export function DataBrowse(props: DataBrowseProps) {
         <h2>{t('browse.title')}</h2>
         <p className="dcx-muted">{t('browse.subtitle')}</p>
       </div>
-      <div className="browse-filters">
-        <label className="browse-field">
-          <span>{t('browse.filter.category')}</span>
-          <select value={category} onChange={event => setCategory(event.target.value)}>
-            <option value="">{t('browse.category.all')}</option>
-            {CATEGORIES.map(item => (
-              <option key={item} value={item}>{t(`browse.category.${item}`)}</option>
-            ))}
-          </select>
-        </label>
-        <label className="browse-field">
-          <span>{t('browse.filter.symbol')}</span>
-          <input value={symbol} placeholder="BTCUSDT" onChange={event => setSymbol(event.target.value)} />
-        </label>
-        <label className="browse-field">
-          <span>{t('browse.filter.source')}</span>
-          <input value={source} placeholder="source-id" onChange={event => setSource(event.target.value)} />
-        </label>
-        <label className="browse-field">
-          <span>{t('browse.filter.days')}</span>
-          <select value={days} onChange={event => setDays(Number(event.target.value))}>
-            {DAY_OPTIONS.map(item => <option key={item} value={item}>{item}</option>)}
-          </select>
-        </label>
-        <label className="browse-field">
-          <span>{t('browse.filter.limit')}</span>
-          <select value={limit} onChange={event => setLimit(Number(event.target.value))}>
-            {LIMIT_OPTIONS.map(item => <option key={item} value={item}>{item}</option>)}
-          </select>
-        </label>
-        <button className="dcx-btn dcx-btn-primary" type="button" disabled={loading} onClick={() => { void runQuery() }}>
-          {loading ? t('browse.loading') : t('browse.query')}
-        </button>
-      </div>
+      <FilterBar
+        t={t}
+        value={filters}
+        loading={loading}
+        onChange={patchFilters}
+        onSubmit={() => { void runQuery() }}
+      />
 
       {error && <p className="dcx-banner dcx-banner-bad" role="alert">{error}</p>}
       {loading && !result && <p className="dcx-muted">{t('browse.loading')}</p>}
@@ -553,6 +232,17 @@ export function DataBrowse(props: DataBrowseProps) {
             {result.truncated && <span className="browse-truncated">{t('browse.summary.truncated')}</span>}
             <span>{t('quality.ok')} {result.quality?.ok ?? 0}</span>
             <span className="browse-suspicious-inline">{t('quality.suspicious')} {result.quality?.suspicious ?? 0}</span>
+            {/*
+              查询路径提示。只有回退到扫目录时才显示 —— 走索引是常态，不必占位。
+              显示它的理由：索引有四条退化路径（文件不存在/落后/损坏行过多/无有效行），
+              任意一条触发查询都**正常返回正确结果**，只慢 18 倍。不显示的话，
+              用户只会觉得「插件越来越慢」，而这恰恰是最难归因的一类问题。
+            */}
+            {result.source === 'scan' && (
+              <span className="browse-degraded" title={t('browse.summary.degradedHint')}>
+                {t('browse.summary.degraded')}
+              </span>
+            )}
           </div>
 
           {candleSeries.map((series, index) => (
@@ -573,111 +263,20 @@ export function DataBrowse(props: DataBrowseProps) {
             </section>
           ))}
 
-          {groups.map(group => {
-            const points = group.points
-            const latest = points[points.length - 1]?.value ?? null
-            const prev = points.length > 1 ? points[points.length - 2]?.value ?? null : null
-            const change = pctChange(latest, prev)
-            const changeTone = change === null ? 'flat' : change >= 0 ? 'up' : 'down'
-            const lineColor = changeTone === 'up' ? CANDLE_UP_COLOR : changeTone === 'down' ? CANDLE_DOWN_COLOR : 'rgba(127,127,137,.7)'
-            return (
-              <section className="browse-card" key={group.key}>
-                <div className="browse-card-head">
-                  <h2>{group.label}{group.unit ? ` · ${group.unit}` : ''}</h2>
-                  <div className="browse-card-stats">
-                    <span className="browse-card-latest">{fmtNumber(latest)}</span>
-                    <span className={`browse-change browse-change-${changeTone}`}>
-                      {change === null ? t('browse.flat') : `${change >= 0 ? '+' : ''}${change.toFixed(2)}%`}
-                    </span>
-                    <Sparkline points={points} />
-                  </div>
-                </div>
-                {points.length > 1 && <LineChart points={points} color={lineColor} />}
-                {points.length === 1 && <p className="dcx-muted">{t('browse.singlePoint')}</p>}
-              </section>
-            )
-          })}
+          {groups.map(group => <SeriesCard key={group.key} t={t} group={group} />)}
 
-          {news.length > 0 && (
-            <section className="browse-card">
-              <div className="browse-card-head"><h2>{t('browse.timeline')}</h2></div>
-              <ol className="browse-timeline">
-                {news.map(fact => {
-                  const title = String(fact.fields.title ?? fact.fields.summary ?? fact.naturalKey)
-                  const media = String(fact.fields.mediaName ?? fact.sourceId)
-                  return (
-                    <li className="browse-timeline-item" key={fact.factId}>
-                      <span className="browse-timeline-dot" />
-                      <div className="browse-timeline-main">
-                        <span className="browse-timeline-title" title={title}>{title}</span>
-                        <span className="browse-timeline-meta">
-                          <span className="dcx-mono">{fmtTime(fact.publishedAt ?? fact.observedAt)}</span>
-                          <span className="dcx-tag">{media}</span>
-                        </span>
-                      </div>
-                    </li>
-                  )
-                })}
-              </ol>
-            </section>
-          )}
+          <NewsTimeline t={t} rows={news} />
 
-          <section className="browse-card">
-            <div className="browse-card-head">
-              <h2>{t('browse.table')}</h2>
-              <span className="dcx-muted">{facts.length}</span>
-            </div>
-            <div className="browse-table">
-              <div className="browse-row browse-row-head">
-                <div className="browse-cell">{t('col.category')}</div>
-                <div className="browse-cell">{t('col.sourceId')}</div>
-                <div className="browse-cell">{t('col.symbol')}</div>
-                <div className="browse-cell">{t('col.observedAt')}</div>
-                <div className="browse-cell">{t('col.period')}</div>
-                <div className="browse-cell">{t('col.quality')}</div>
-              </div>
-              {pageRows.map(fact => {
-                const suspicious = fact.quality?.status === 'suspicious'
-                const isOpen = !!expanded[fact.factId]
-                return (
-                  <div className="browse-row" key={fact.factId}>
-                    <div className="browse-cell"><span className="dcx-tag">{fact.category}</span></div>
-                    <div className="browse-cell"><span className="dcx-mono">{fact.sourceId}</span></div>
-                    <div className="browse-cell"><span className="dcx-mono">{fact.symbol ?? '—'}</span></div>
-                    <div className="browse-cell"><span className="dcx-mono">{fmtTime(fact.observedAt)}</span></div>
-                    <div className="browse-cell"><span className="dcx-mono">{fact.period ?? '—'}</span></div>
-                    <div className="browse-cell">
-                      <span className={`dcx-badge ${suspicious ? 'dcx-bad' : 'dcx-ok'}`} data-quality={fact.quality?.status ?? 'ok'}>
-                        {t(`quality.${fact.quality?.status ?? 'ok'}`)}
-                      </span>
-                    </div>
-                    <button className="browse-expand" type="button" onClick={() => toggleExpand(fact.factId)}>
-                      {isOpen ? t('browse.table.collapse') : t('browse.table.expand')}
-                    </button>
-                    {isOpen && (
-                      <div className="browse-fields">
-                        {Object.entries(fact.fields).map(([key, value]) => (
-                          <span className="browse-field-item" key={key}>
-                            <code>{key}</code><span>{typeof value === 'object' ? JSON.stringify(value) : String(value)}</span>
-                          </span>
-                        ))}
-                        {Object.keys(fact.fields).length === 0 && <span className="dcx-muted">{t('browse.noSeries')}</span>}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-            <div className="browse-pager">
-              <button type="button" className="dcx-btn dcx-btn-sm" disabled={safePage <= 0} onClick={() => setPage(safePage - 1)}>
-                {t('browse.table.prev')}
-              </button>
-              <span className="dcx-muted">{t('browse.table.page', { page: safePage + 1, pages: pageCount })}</span>
-              <button type="button" className="dcx-btn dcx-btn-sm" disabled={safePage >= pageCount - 1} onClick={() => setPage(safePage + 1)}>
-                {t('browse.table.next')}
-              </button>
-            </div>
-          </section>
+          <FactTable
+            t={t}
+            rows={pageRows}
+            total={tableRows.length}
+            page={safePage}
+            pageCount={pageCount}
+            expanded={expanded}
+            onToggle={toggleExpand}
+            onPage={setPage}
+          />
         </>
       )}
     </div>
@@ -695,6 +294,7 @@ export const BROWSE_CSS = `
 .browse-field input { min-width: 130px; }
 .browse-summary { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; opacity: .8; }
 .browse-truncated { color: var(--dcx-warn, #d59a35); }
+.browse-degraded { color: var(--dcx-warn, #d59a35); cursor: help; }
 .browse-suspicious-inline { color: var(--dcx-bad, #e05b5b); }
 .browse-card { display: flex; flex-direction: column; gap: 10px; padding: 16px 16px 14px; border: 1px solid var(--dcx-line, rgba(127,127,137,.22)); border-radius: 14px; background: rgba(127,127,137,.03); }
 .browse-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

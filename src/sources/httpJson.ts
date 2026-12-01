@@ -8,7 +8,7 @@
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
-import type { FetchContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, RawFetch, SourceAdapter, HttpJsonSource } from './types.ts'
 
 interface WireRecord {
   key: Record<string, string | number>
@@ -25,13 +25,13 @@ export function buildEndpoint(endpoint: string, from: Date, to: Date): string {
     .replaceAll('{to}', encodeURIComponent(to.toISOString()))
 }
 
-export function createHttpJsonAdapter(source: SourceConfig): SourceAdapter {
+export function createHttpJsonAdapter(source: HttpJsonSource): SourceAdapter {
   if (!source.endpoint) throw new Error(`来源 ${source.id} 缺少 endpoint`)
 
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {
-      const url = buildEndpoint(source.endpoint as string, context.from, context.to)
+      const url = buildEndpoint(source.endpoint, context.from, context.to)
       const headers: Record<string, string> = { accept: 'application/json' }
       if (source.credentialRef) {
         const secret = await context.resolveSecret(source.credentialRef)
@@ -89,7 +89,7 @@ export function createHttpJsonAdapter(source: SourceConfig): SourceAdapter {
       try {
         const to = new Date()
         const from = new Date(to.getTime() - 60 * 60 * 1000)
-        const response = await fetchText(buildEndpoint(source.endpoint as string, from, to), {
+        const response = await fetchText(buildEndpoint(source.endpoint, from, to), {
           timeoutMs: Math.min(context.timeoutMs, 8000),
           retryLimit: 0,
           maxBodyBytes: context.maxBodyBytes,

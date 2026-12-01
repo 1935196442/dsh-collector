@@ -6,7 +6,7 @@
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
-import type { FetchContext, ParseContext, RawFetch, SourceAdapter, SourceConfig } from './types.ts'
+import type { FetchContext, ParseContext, RawFetch, SourceAdapter, OkxSource } from './types.ts'
 import { USER_AGENT, clampLimit, inWindow, isoFromMs, toNumber } from './shared.ts'
 
 const ENDPOINT = 'https://www.okx.com/api/v5/market/candles'
@@ -24,7 +24,7 @@ function normalizeSymbol(instId: string): string {
   return instId.toUpperCase().replaceAll('-', '')
 }
 
-export function createOkxAdapter(source: SourceConfig): SourceAdapter {
+export function createOkxAdapter(source: OkxSource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {
