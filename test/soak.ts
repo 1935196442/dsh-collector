@@ -31,6 +31,7 @@ const settings = (): CollectorSettings => ({
   retryLimit: 0,
   maxBackfillDays: 30,
   archiveRetentionDays: 90,
+  maxBodyBytes: 20 * 1024 * 1024,
   sources: [{
     id: 'demo-market',
     label: '内置演示行情',

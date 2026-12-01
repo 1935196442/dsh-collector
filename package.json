@@ -20,8 +20,8 @@
   ],
   "scripts": {
     "build": "node build.mjs",
-    "typecheck": "tsc -p tsconfig.json",
-    "test": "node build.mjs --test && node test/smoke.mjs && node test/adapters.mjs && node test/query.mjs && node test/acceptance.mjs && node test/ui-render.mjs",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
+    "test": "node build.mjs --test && node test/smoke.mjs && node test/adapters.mjs && node test/query.mjs && node test/acceptance.mjs && node test/regression-p0.mjs && node test/regression-p0b.mjs && node test/regression-p1.mjs && node test/regression-p1b.mjs && node test/regression-p2.mjs && node test/ui-render.mjs",
     "soak": "node build.mjs --test && node test/soak.mjs",
     "live": "node build.mjs && node scripts/live-check.mjs",
     "preview": "node build.mjs && node scripts/preview.mjs"
@@ -58,6 +58,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
     "esbuild": "^0.25.10",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

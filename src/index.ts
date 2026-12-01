@@ -34,6 +34,7 @@ export interface CollectorConfig {
   retryLimit: VolatileLike<number>
   maxBackfillDays: VolatileLike<number>
   archiveRetentionDays: VolatileLike<number>
+  maxBodyBytes: VolatileLike<number>
   archiveRetentionByCategory?: VolatileLike<Partial<Record<Category, number>>>
   dataDir?: string
   sources: VolatileLike<SourceConfig[]>
@@ -49,6 +50,8 @@ export const Config = z.object({
   retryLimit: z.number().step(1).min(0).max(5).default(2).volatile(),
   maxBackfillDays: z.number().step(1).min(1).max(365).default(7).volatile(),
   archiveRetentionDays: retention(1).default(90).volatile(),
+  // 单响应上限，防止异常/被投毒的来源把进程内存打满。默认 20 MiB。
+  maxBodyBytes: z.number().step(1024 * 1024).min(1024 * 1024).max(512 * 1024 * 1024).default(20 * 1024 * 1024).volatile(),
   archiveRetentionByCategory: z.object({
     market: retention(1),
     news: retention(1),
@@ -68,12 +71,14 @@ export const Config = z.object({
     endpoint: z.string(),
     // 真实来源的定位字段：只来自配置，工具参数不能传。
     symbol: z.string(),
+    unit: z.string(),
     interval: z.string(),
     secid: z.string(),
     klt: z.number(),
     column: z.string(),
     reportName: z.string(),
     minIntervalMs: z.number(),
+    maxBodyBytes: z.number(),
     rules: z.array(z.object({
       id: z.string().required(),
       kind: z.string().required(),
@@ -118,6 +123,7 @@ function settingsOf(config: CollectorConfig): CollectorSettings {
     retryLimit: read(config.retryLimit, 2),
     maxBackfillDays: read(config.maxBackfillDays, 7),
     archiveRetentionDays: read(config.archiveRetentionDays, 90),
+    maxBodyBytes: read(config.maxBodyBytes, 20 * 1024 * 1024),
     archiveRetentionByCategory: byCategory && typeof byCategory === 'object' ? byCategory : {},
     sources: normalizeSources(read(config.sources, [])),
   }

@@ -182,9 +182,10 @@ export async function runQuery(store: FileStore, input: QueryInput): Promise<Que
   const slice = matched.slice(0, limit)
   const facts = slice.map(toView)
 
-  // fields 键并集（基于实际返回行），稳定字典序。
+  // fields 键并集 / 质量统计 / 来源集合 / 时间跨度：一律基于「全部命中」而不是截断后的样本。
+  // 若按 slice 算，limit=100 时返回 quality.ok=100 而 total=5000，前端会读成「100% 正常」。
   const fieldSet = new Set<string>()
-  for (const record of slice) {
+  for (const record of matched) {
     for (const key of Object.keys(record.fields)) fieldSet.add(key)
   }
   const fields = [...fieldSet].sort()
@@ -194,7 +195,7 @@ export async function runQuery(store: FileStore, input: QueryInput): Promise<Que
   const sources = new Set<string>()
   let spanFromMs: number | undefined
   let spanToMs: number | undefined
-  for (const record of slice) {
+  for (const record of matched) {
     if (record.quality.status === 'suspicious') suspicious += 1
     else ok += 1
     sources.add(record.sourceId)
@@ -215,6 +216,7 @@ export async function runQuery(store: FileStore, input: QueryInput): Promise<Que
     quality: {
       ok,
       suspicious,
+      // ok + suspicious 恒等于 total，前端可直接算比例。
       sources: [...sources].sort(),
       spanFrom: spanFromMs === undefined ? undefined : new Date(spanFromMs).toISOString(),
       spanTo: spanToMs === undefined ? undefined : new Date(spanToMs).toISOString(),

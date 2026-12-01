@@ -19,6 +19,8 @@ export interface SourceConfig {
   endpoint?: string
   /** binance 交易对，如 BTCUSDT；okx 实例，如 BTC-USDT。 */
   symbol?: string
+  /** 计价/计量单位，如 CNY / HKD / USD / USDT；省略时由适配器按市场推断。 */
+  unit?: string
   /** binance: 1h / 1d；okx: 1H / 1D。 */
   interval?: string
   /** eastmoney：市场.代码，如 1.000001（沪）/ 0.000001（深）。 */
@@ -31,6 +33,8 @@ export interface SourceConfig {
   reportName?: string
   /** 该来源最小请求间隔（毫秒），缺省由适配器给默认值。 */
   minIntervalMs?: number
+  /** 该来源响应体字节上限，缺省用全局设置（20 MiB）。 */
+  maxBodyBytes?: number
   rules?: QualityRule[]
 }
 
@@ -40,6 +44,8 @@ export interface FetchContext {
   timeoutMs: number
   retryLimit: number
   signal: AbortSignal
+  /** 响应体字节上限；省略时 fetch 层用默认 20 MiB。 */
+  maxBodyBytes?: number
   resolveSecret: (ref: string) => Promise<string | undefined>
 }
 

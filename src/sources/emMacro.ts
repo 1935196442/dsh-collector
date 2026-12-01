@@ -43,6 +43,7 @@ export function createEmMacroAdapter(source: SourceConfig): SourceAdapter {
       const response = await fetchText(url, {
         timeoutMs: context.timeoutMs,
         retryLimit: context.retryLimit,
+        maxBodyBytes: context.maxBodyBytes,
         headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
         signal: context.signal,
         minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
@@ -98,6 +99,7 @@ export function createEmMacroAdapter(source: SourceConfig): SourceAdapter {
         const response = await fetchText(`${ENDPOINT}?${params.toString()}`, {
           timeoutMs: Math.min(context.timeoutMs, 8000),
           retryLimit: 0,
+          maxBodyBytes: context.maxBodyBytes,
           headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
           signal: context.signal,
           minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,

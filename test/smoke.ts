@@ -21,6 +21,7 @@ const settings = (): CollectorSettings => ({
   retryLimit: 0,
   maxBackfillDays: 30,
   archiveRetentionDays: 90,
+  maxBodyBytes: 20 * 1024 * 1024,
   sources: [{
     id: 'demo-market',
     label: '内置演示行情',
@@ -139,9 +140,17 @@ try {
   assert.equal(forbidden.error.code, 'collector/forbidden')
   ok('采集台 RPC：非 owner 被拒绝')
 
-  const unknown = await rpc('drop', {}, undefined, undefined) as { ok: boolean; error: { code: string } }
+  // 未知接口：用 owner 身份调用，验证的是「路由不存在」而不是「没有权限」。
+  // （缺 peer 现在会被鉴权拦成 forbidden，这里必须显式给 owner 才能测得路由分支。）
+  const unknown = await rpc('drop', {}, undefined, { principal: { kind: 'owner' } }) as { ok: boolean; error: { code: string } }
   assert.equal(unknown.error.code, 'collector/unknown-endpoint')
   ok('采集台 RPC：未知接口返回明确错误')
+
+  // 缺 peer 必须被拒绝：这是安全边界，不能因为「拿不到身份」就当成主人。
+  const anonymous = await rpc('drop', {}, undefined, undefined) as { ok: boolean; error: { code: string } }
+  assert.equal(anonymous.ok, false)
+  assert.equal(anonymous.error.code, 'collector/forbidden', '缺 peer 时必须拒绝，不能走到路由层')
+  ok('采集台 RPC：缺 peer 被拒绝（默认拒绝，不当成 owner）')
 
   const runViaRpc = await rpc('run', { days: 1 }, undefined, { principal: { kind: 'owner' } }) as {
     ok: boolean

@@ -1,9 +1,9 @@
 /** 面向 DSH 的工具契约：触发采集、查状态、自检、受控重放、查询与导出。 */
 
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { CollectorEngine } from './core/collector.ts'
-import { buildCsv, buildJson } from './core/export.ts'
+import { buildCsv, buildJson, writeExportUnique } from './core/export.ts'
 import type { QueryInput } from './core/query.ts'
 import { defineTool } from './core/tool.ts'
 import { assertIsoBound } from './core/util.ts'
@@ -171,15 +171,14 @@ export function registerCollectorTools(tools: ToolRegistry, engine: CollectorEng
       const payload = args.format === 'json' ? buildJson(result) : buildCsv(result)
       const dir = join(engine.dataDir, 'exports')
       await mkdir(dir, { recursive: true })
-      const path = join(dir, payload.filename)
-      await writeFile(path, payload.content, 'utf8')
+      const written = await writeExportUnique(dir, payload)
       return {
-        path,
-        filename: payload.filename,
+        path: join(dir, written.filename),
+        filename: written.filename,
         format: payload.ext,
         mime: payload.mime,
         rows: payload.rows,
-        bytes: Buffer.byteLength(payload.content, 'utf8'),
+        bytes: written.bytes,
       }
     },
   }))

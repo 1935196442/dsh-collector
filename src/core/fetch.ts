@@ -3,11 +3,66 @@
 import { errorMessage, redactUrl, sleep } from './util.ts'
 
 export class FetchError extends Error {
-  constructor(readonly code: 'TIMEOUT' | 'NETWORK' | 'HTTP_STATUS' | 'RATE_LIMITED' | 'CANCELLED', message: string) {
+  constructor(
+    readonly code: 'TIMEOUT' | 'NETWORK' | 'HTTP_STATUS' | 'RATE_LIMITED' | 'CANCELLED' | 'BODY_TOO_LARGE',
+    message: string,
+  ) {
     super(message)
     this.name = 'FetchError'
   }
 }
+
+/**
+ * 读取响应体，超过上限立刻中断。
+ *
+ * 早先是 `Buffer.from(await response.arrayBuffer())`：整个响应无条件读进内存，
+ * 一个被配置成指向大文件（或恶意返回 10GB）的 endpoint 就能把 DSH 主进程打满。
+ * 这里两道防线：① Content-Length 声明超限直接拒绝，连读都不读；② 边读边累计，
+ * 真超了就 cancel 掉流并抛错，不会先把内存吃掉再判断。
+ */
+async function readBodyWithLimit(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {})
+    throw new FetchError(
+      'BODY_TOO_LARGE',
+      `响应体过大：声明 ${formatBytes(declared)}，上限 ${formatBytes(maxBytes)}`,
+    )
+  }
+  if (!response.body) return Buffer.alloc(0)
+
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new FetchError(
+          'BODY_TOO_LARGE',
+          `响应体过大：已读超过上限 ${formatBytes(maxBytes)}，已中断`,
+        )
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total)
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MiB`
+}
+
+/** 默认响应体上限：20 MiB。行情/新闻/宏观的单个响应远小于此，超了几乎一定是配置错了或被投毒。 */
+export const DEFAULT_MAX_BODY_BYTES = 20 * 1024 * 1024
 
 export interface FetchOptions {
   timeoutMs: number
@@ -16,6 +71,8 @@ export interface FetchOptions {
   signal?: AbortSignal
   /** 同一站点两次请求之间的最小间隔，避免对来源造成突发压力。 */
   minIntervalMs?: number
+  /** 响应体字节上限，超过即中断并报错；默认 20 MiB。 */
+  maxBodyBytes?: number
 }
 
 export interface FetchResponse {
@@ -70,7 +127,8 @@ export async function fetchText(url: string, options: FetchOptions): Promise<Fet
         signal: controller.signal,
         headers: options.headers,
       })
-      const body = Buffer.from(await response.arrayBuffer())
+      const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+      const body = await readBodyWithLimit(response, maxBytes)
       const headers: Record<string, string> = {}
       response.headers.forEach((value, key) => { headers[key] = value })
 

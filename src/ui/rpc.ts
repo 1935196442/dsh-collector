@@ -14,7 +14,7 @@ export interface UiRpcDeps {
   logger: { warn(message: string): void }
 }
 
-type Peer = { principal?: { kind?: string }; kind?: string } | undefined
+type Peer = { principal?: { kind?: string }; kind?: string } | null | undefined
 type Payload = Record<string, unknown>
 
 interface RpcFailure {
@@ -26,8 +26,17 @@ function failure(code: string, message: string): RpcFailure {
   return { ok: false, error: { code: `collector/${code}`, message, details: {} } }
 }
 
+/**
+ * 只放行明确的 owner。
+ *
+ * 早先是 `peer === undefined || ...`，等于把「取不到连接身份」当成「是主人」：
+ * 任何没带 peer 的调用方（未认证连接、上游中间件转发丢失 peer、脚本直连通道）
+ * 都能读写采集台，包括触发采集和导出落盘。
+ * 权限判断必须默认拒绝（fail-closed）：身份缺失就是无权，不是有权。
+ */
 function isOwner(peer: Peer): boolean {
-  return peer === undefined || peer?.principal?.kind === 'owner' || peer?.kind === 'owner'
+  if (peer === undefined || peer === null) return false
+  return peer.principal?.kind === 'owner' || peer.kind === 'owner'
 }
 
 function boundedDays(value: unknown): number {

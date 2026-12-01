@@ -86,6 +86,7 @@ const config = {
   retryLimit: 0,
   maxBackfillDays: 30,
   archiveRetentionDays: 90,
+  maxBodyBytes: 20 * 1024 * 1024,
   archiveRetentionByCategory: {},
   dataDir,
   sources,

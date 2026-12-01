@@ -20,6 +20,10 @@ export function toNumber(value: unknown): number {
 /**
  * 窗口过滤：时间戳落在 [from, to] 内才保留。边界缺省不拦；
  * 时间戳无法解析时放行（交给下游质量校验与入库归一化处理）。
+ *
+ * 适用于「时间戳就是记录本身时点」的序列（分钟/小时级 K 线、新闻）。
+ * 日线这类「一根 K 线覆盖一整天」的数据请用 inPeriodWindow，
+ * 否则收盘时刻（如 15:00）会落在请求窗口之外而被误丢。
  */
 export function inWindow(
   observedAt: string | undefined,
@@ -33,5 +37,27 @@ export function inWindow(
   if (Number.isNaN(t)) return true
   if (from && t < from.getTime()) return false
   if (to && t > to.getTime()) return false
+  return true
+}
+
+/**
+ * 按「统计期」做窗口过滤：只要该周期与请求窗口有交集就保留。
+ *
+ * 为什么需要它：日线一根 K 线覆盖 [当日 00:00, 当日 15:00+08:00) 整段。
+ * 若按收盘时刻判断，采「最近 1 天」时昨天那根（收盘早于 from）会被丢掉，
+ * 导致日线数据永远落后一天，且静默无报错。
+ *
+ * @param periodStartMs 周期起点（含），如当日开盘时间。
+ * @param periodEndMs 周期终点（含），如当日收盘时间或收盘+1ms。
+ */
+export function inPeriodWindow(
+  periodStartMs: number,
+  periodEndMs: number,
+  from?: Date,
+  to?: Date,
+): boolean {
+  if (!Number.isFinite(periodStartMs) || !Number.isFinite(periodEndMs)) return true
+  if (from && periodEndMs < from.getTime()) return false
+  if (to && periodStartMs > to.getTime()) return false
   return true
 }

@@ -41,6 +41,7 @@ export function createHttpJsonAdapter(source: SourceConfig): SourceAdapter {
       const response = await fetchText(url, {
         timeoutMs: context.timeoutMs,
         retryLimit: context.retryLimit,
+        maxBodyBytes: context.maxBodyBytes,
         headers,
         signal: context.signal,
       })
@@ -60,9 +61,19 @@ export function createHttpJsonAdapter(source: SourceConfig): SourceAdapter {
         throw new Error(`响应不是合法 JSON：${errorMessage(error)}`)
       }
       if (!Array.isArray(payload.records)) throw new Error('响应缺少 records 数组')
-      return payload.records.map((record) => {
-        if (!record || typeof record !== 'object' || !record.key || typeof record.fields !== 'object') {
-          throw new Error('records 条目必须包含 key 与 fields')
+      return payload.records.map((record, index) => {
+        // typeof null === 'object'，旧判断会让 fields: null 混过去，落库时变成没有字段的空事实。
+        if (!record || typeof record !== 'object' || Array.isArray(record)) {
+          throw new Error(`records[${index}] 不是对象`)
+        }
+        if (!record.key || typeof record.key !== 'object' || Array.isArray(record.key)) {
+          throw new Error(`records[${index}] 缺少 key 对象`)
+        }
+        if (!record.fields || typeof record.fields !== 'object' || Array.isArray(record.fields)) {
+          throw new Error(`records[${index}] 缺少 fields 对象`)
+        }
+        if (Object.keys(record.fields).length === 0) {
+          throw new Error(`records[${index}] 的 fields 为空对象，没有任何可落库的事实内容`)
         }
         return {
           naturalKey: stableStringify(record.key),
@@ -81,6 +92,7 @@ export function createHttpJsonAdapter(source: SourceConfig): SourceAdapter {
         const response = await fetchText(buildEndpoint(source.endpoint as string, from, to), {
           timeoutMs: Math.min(context.timeoutMs, 8000),
           retryLimit: 0,
+          maxBodyBytes: context.maxBodyBytes,
           signal: context.signal,
         })
         return { ok: response.status < 400, status: response.status }

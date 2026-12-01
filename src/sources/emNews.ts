@@ -51,6 +51,7 @@ export function createEmNewsAdapter(source: SourceConfig): SourceAdapter {
       const response = await fetchText(url, {
         timeoutMs: context.timeoutMs,
         retryLimit: context.retryLimit,
+        maxBodyBytes: context.maxBodyBytes,
         headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
         signal: context.signal,
         minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
@@ -74,25 +75,45 @@ export function createEmNewsAdapter(source: SourceConfig): SourceAdapter {
       if (!Array.isArray(list)) throw new Error('东财新闻响应缺少 data.list 数组')
 
       const facts: CandidateFact[] = []
+      const seen = new Set<string>()
+      let skipped = 0
       for (const item of list) {
         const publishedAt = item.showTime?.trim() || undefined
         const title = item.title?.trim() || ''
         const newsId = item.code?.trim() || undefined
+        const url = item.url?.trim() || item.uniqueUrl?.trim() || ''
+        // 自然键优先级：东财新闻 id > 详情链接。
+        // 两者都取不到时不能用「标题+时间」凑键：同标题同秒的多条快讯会算出同一个键，
+        // 后一条被当成前一条的新 revision，原文被覆盖。此时跳过该条并留底。
         const key = newsId
           ? { source: source.id, newsId }
-          : { source: source.id, title, publishTime: publishedAt ?? '' }
+          : url
+            ? { source: source.id, url }
+            : undefined
+        if (!key) {
+          skipped += 1
+          continue
+        }
+        const naturalKey = stableStringify(key)
+        // 同一批里重复出现同一条（接口翻页重叠）只保留第一次，避免自己顶自己。
+        if (seen.has(naturalKey)) continue
+        seen.add(naturalKey)
         const fact: CandidateFact = {
-          naturalKey: stableStringify(key),
+          naturalKey,
           publishedAt,
           observedAt: publishedAt,
           fields: {
             title,
             summary: item.summary?.trim() || '',
             mediaName: item.mediaName?.trim() || '',
-            url: item.url?.trim() || item.uniqueUrl?.trim() || '',
+            url,
           },
         }
         if (inWindow(fact.observedAt, fact.publishedAt, context.from, context.to)) facts.push(fact)
+      }
+      if (skipped > 0) {
+        // 不静默吞掉：没有可识别身份的条目无法幂等入库，如实计数让上游日志可查。
+        console.warn(`[em-news] ${source.id} 跳过 ${skipped} 条缺少 id 与链接的新闻`)
       }
       return facts
     },
@@ -112,6 +133,7 @@ export function createEmNewsAdapter(source: SourceConfig): SourceAdapter {
         const response = await fetchText(`${ENDPOINT}?${params.toString()}`, {
           timeoutMs: Math.min(context.timeoutMs, 8000),
           retryLimit: 0,
+          maxBodyBytes: context.maxBodyBytes,
           headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
           signal: context.signal,
           minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
