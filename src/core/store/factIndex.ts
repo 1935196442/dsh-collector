@@ -16,9 +16,16 @@
  * 陈旧的旧版本行自然被覆盖 —— 和归档索引同一套思路。
  *
  * 索引是**可重建的缓存**，不是唯一真相：
- *   - 追加失败静默降级（下次查询发现「行数明显少于事实文件数」就回退扫目录并重建）；
+ *   - 追加失败静默降级（下次查询发现「覆盖的自然键数少于磁盘上的键数」就回退扫目录并重建）；
  *   - `rebuild()` 从事实文件重建，原子替换；
  *   - 行数膨胀到一定程度（陈旧版本行太多）时自动压缩。
+ *
+ * 有效性判定的口径（踩过坑，写死在这里）：
+ *   比较的**必须是同一口径的计数** —— 索引覆盖的自然键数 vs 磁盘上的自然键数（`keys/**​/current.json`），
+ *   绝不能拿“索引键数”去比“事实文件数”。事实文件数把同一键的每个 revision 都算一个，
+ *   只要存在任何一次修订，前者就永远小于后者，索引会被永久判成 stale，
+ *   每次查询都退化成扫全库 + 重建索引 —— 比不建索引还慢。
+ *   膨胀压缩（`compactIfNeeded`）反过来**必须**用文件数：那里衡量的是“索引行数对不对得上磁盘行数”。
  *
  * 一致性边界：索引写入与事实写入在同一个自然键锁内、且排在事实落盘之后。
  * 所以「索引有这行 ⇒ 事实文件一定存在」；反过来不成立（索引可能滞后），
@@ -146,15 +153,15 @@ export class FactIndex {
    *
    * 判定「可用」需要同时满足三条：
    *   1. 文件存在且至少能解析出一些行；
-   *   2. 覆盖的自然键数不少于事实文件数 —— 追加失败会让索引落后，落后说明索引
-   *      不可信。这里有个保守之处：同一自然键的 N 个 revision 占 N 个文件却只贡献
-   *      1 个键，所以这个条件在「修订很多」时会把尚可用的索引判成 stale，退化成扫目录。
-   *      这是刻意选的：**漏数据比慢更糟**，反方向（索引有行但文件不在）绝不放过；
+   *   2. 覆盖的自然键数不少于磁盘上的自然键数 —— 追加失败会让索引落后，落后说明索引
+   *      不可信。**两边都是自然键数**（索引去重后的 keyHash 数 / `keys` 下的 current.json 数），
+   *      不是事实文件数：钉住「漏数据比慢更糟」，反方向（索引有行但文件不在）绝不放过；
    *   3. 损坏行（半行）比例不超过 10% —— 进程被杀留下的断行不该整体判废。
    *
-   * @param aliveFacts 事实文件总数，用来判断索引是否落后。不传就跳过完整性检查。
+   * @param aliveKeys 磁盘上的自然键数（`keys/<cat>/<shard>/<hash>/current.json` 的个数）。
+   *   不传就跳过完整性检查。
    */
-  async load(aliveFacts?: number): Promise<LoadOutcome> {
+  async load(aliveKeys?: number): Promise<LoadOutcome> {
     let raw: string
     try {
       raw = await readFile(this.path, 'utf8')
@@ -183,13 +190,13 @@ export class FactIndex {
       return { kind: 'unusable', detail: `索引损坏行过多（${broken}/${total}）` }
     }
 
-    if (aliveFacts !== undefined && aliveFacts > 0) {
-      // 存活条数：按 keyHash 去重后的条数。索引行数应 ≥ 存活条数（多出来的是旧修订）。
-      const aliveKeys = new Set(entries.map(entry => entry.kh)).size
-      if (aliveKeys < aliveFacts) {
+    if (aliveKeys !== undefined && aliveKeys > 0) {
+      // 存活键数：按 keyHash 去重后的条数。两边同口径，修订不再把它压低。
+      const indexedKeys = new Set(entries.map(entry => entry.kh)).size
+      if (indexedKeys < aliveKeys) {
         return {
           kind: 'stale',
-          detail: `索引覆盖 ${aliveKeys} 个自然键，磁盘上有 ${aliveFacts} 个 —— 索引落后，回退扫目录`,
+          detail: `索引覆盖 ${indexedKeys} 个自然键，磁盘上有 ${aliveKeys} 个 —— 索引落后，回退扫目录`,
         }
       }
     }
@@ -201,6 +208,33 @@ export class FactIndex {
       if (!previous || entry.rev > previous.rev) latest.set(entry.kh, entry)
     }
     return { kind: 'ok', entries: [...latest.values()] }
+  }
+
+  /**
+   * 索引覆盖的自然键数（按 keyHash 去重）。
+   *
+   * 用途：单独诊断「索引到底落后没落后」，不付 `load()` 把每行都解析成完整对象的内存代价。
+   * 查询主路径**不用**它 —— 那里已经要 `load()` 出条目，再单独数一遍就是白读一遍文件，
+   * 落后的判定直接由 `load(aliveKeys)` 内部完成。这里只留给需要轻量探针的场合。
+   */
+  async countKeys(): Promise<number> {
+    let raw: string
+    try {
+      raw = await readFile(this.path, 'utf8')
+    } catch {
+      return 0
+    }
+    const keys = new Set<string>()
+    for (const line of raw.split('\n')) {
+      if (line.trim() === '') continue
+      try {
+        const entry = JSON.parse(line) as FactIndexEntry
+        if (entry && typeof entry.kh === 'string') keys.add(entry.kh)
+      } catch {
+        // 半行/坏行不计入：它的影响由 load() 的损坏率上限兜住。
+      }
+    }
+    return keys.size
   }
 
   /** 从事实文件重建索引（原子替换，中途失败不影响旧索引）。返回写入行数。 */

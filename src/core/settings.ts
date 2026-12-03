@@ -38,15 +38,124 @@ function asNumber(value: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined
 }
 
-function normalizeRules(value: unknown): QualityRule[] {
-  return Array.isArray(value) ? value as QualityRule[] : []
+/** 规则种类：与 `QualityRule.kind` 保持同步。 */
+const RULE_KINDS = ['required', 'range', 'jump'] as const
+
+/**
+ * 质量规则的逐项校验。
+ *
+ * 为什么不能直接 `value as QualityRule[]`：配置是手写 JSON，用户会写成
+ * `{"kind":"rnage"}`、`{"kind":"range","min":"5","max":3}`、`{"kind":"jump"}` 这种。
+ * 直接断言等于把它们原样交给 `validateFact`，那里的行为是：
+ *   - `kind` 不认识的规则：for 循环里三个 if 都不命中 → 静默跳过，等于规则不存在；
+ *   - `range` 缺 field：`fieldValue` 返回 undefined → `isBlank` 为真 → `continue`，静默放行；
+ *   - `range` 的 min 是 `"5"`（字符串）：`numeric < "5"` 走隐式转换，"abc" 会得到 NaN，
+ *     比较恒为 false → 上下限形同虚设；
+ *   - `jump` 缺 maxJumpPct：条件恒不成立 → 永远不报可疑。
+ * 这些错都只表现为“校验好像没生效”，不报错、不告警，排查代价极高。
+ * 所以这里逐条卡死，坏的**丢弃并告警**（沿用本文件既有的 warnings 机制），好的原样保留（含原 id，
+ * 因为 `quality.rules` 里上报的就是这个 id）。
+ */
+function normalizeRules(value: unknown, sourceId: string): { rules: QualityRule[]; warnings: string[] } {
+  if (value === undefined || value === null) return { rules: [], warnings: [] }
+  if (!Array.isArray(value)) {
+    return { rules: [], warnings: [`来源 ${sourceId}：rules 不是数组，已忽略全部规则`] }
+  }
+
+  const rules: QualityRule[] = []
+  const warnings: string[] = []
+  const seen = new Set<string>()
+
+  for (const item of value) {
+    if (item === null || typeof item !== 'object') {
+      warnings.push(`来源 ${sourceId}：rules 里有一项不是对象，已丢弃（${JSON.stringify(item)}）`)
+      continue
+    }
+    const raw = item as Record<string, unknown>
+    const id = asString(raw.id)
+    if (!id) {
+      warnings.push(`来源 ${sourceId}：有一条规则缺少非空 id，已丢弃`)
+      continue
+    }
+    if (seen.has(id)) {
+      // 同 id 会在 quality.rules 里重名，无法区分是哪条触发，直接丢弃后来的。
+      warnings.push(`来源 ${sourceId}：规则 id「${id}」重复，后者已丢弃`)
+      continue
+    }
+
+    const kind = raw.kind
+    if (typeof kind !== 'string' || !(RULE_KINDS as readonly string[]).includes(kind)) {
+      warnings.push(
+        `来源 ${sourceId}：规则「${id}」的 kind「${String(kind)}」无效，已丢弃（支持：${RULE_KINDS.join(' / ')}）`,
+      )
+      continue
+    }
+
+    const field = asString(raw.field)
+    const rule: QualityRule = { id, kind: kind as QualityRule['kind'] }
+
+    if (kind === 'required') {
+      // required 靠 field 判断“必填项是否缺失”，没有 field 就没有意义。
+      if (!field) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（required）缺少 field，已丢弃`)
+        continue
+      }
+      rule.field = field
+    } else if (kind === 'range') {
+      if (!field) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（range）缺少 field，已丢弃`)
+        continue
+      }
+      const min = raw.min === undefined ? undefined : asNumber(raw.min)
+      const max = raw.max === undefined ? undefined : asNumber(raw.max)
+      if (raw.min !== undefined && min === undefined) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（range）的 min 不是有限数，已丢弃`)
+        continue
+      }
+      if (raw.max !== undefined && max === undefined) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（range）的 max 不是有限数，已丢弃`)
+        continue
+      }
+      if (min === undefined && max === undefined) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（range）min / max 都没给，已丢弃`)
+        continue
+      }
+      if (min !== undefined && max !== undefined && min > max) {
+        // 上下限反了会让每条数据都越界，必然是全量 reject —— 明显是配置笔误。
+        warnings.push(`来源 ${sourceId}：规则「${id}」（range）的 min(${min}) > max(${max})，已丢弃`)
+        continue
+      }
+      rule.field = field
+      if (min !== undefined) rule.min = min
+      if (max !== undefined) rule.max = max
+    } else {
+      // jump：拿上一版同字段比较，必须同时有 field 和正的 maxJumpPct。
+      if (!field) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（jump）缺少 field，已丢弃`)
+        continue
+      }
+      const maxJumpPct = asNumber(raw.maxJumpPct)
+      if (maxJumpPct === undefined || maxJumpPct <= 0) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（jump）的 maxJumpPct 缺失或不为正数，已丢弃`)
+        continue
+      }
+      rule.field = field
+      rule.maxJumpPct = maxJumpPct
+    }
+
+    seen.add(id)
+    rules.push(rule)
+  }
+
+  return { rules, warnings }
 }
 
-function normalizeCommon(raw: Record<string, unknown>): SourceCommon | undefined {
+function normalizeCommon(raw: Record<string, unknown>): { common?: SourceCommon; warnings: string[] } {
   const id = asString(raw.id)
   const label = asString(raw.label)
   const category = asString(raw.category)
-  if (!id || !label) return undefined
+  if (!id || !label) return { warnings: [] }
+  const rules = normalizeRules(raw.rules, id)
   const common: SourceCommon = {
     id,
     label,
@@ -54,7 +163,7 @@ function normalizeCommon(raw: Record<string, unknown>): SourceCommon | undefined
       ? category as Category
       : 'market',
     enabled: raw.enabled === true,
-    rules: normalizeRules(raw.rules),
+    rules: rules.rules,
   }
   const expected = asNumber(raw.expectedIntervalMinutes)
   if (expected !== undefined) common.expectedIntervalMinutes = expected
@@ -64,7 +173,7 @@ function normalizeCommon(raw: Record<string, unknown>): SourceCommon | undefined
   if (minIntervalMs !== undefined) common.minIntervalMs = minIntervalMs
   const maxBodyBytes = asNumber(raw.maxBodyBytes)
   if (maxBodyBytes !== undefined) common.maxBodyBytes = maxBodyBytes
-  return common
+  return { common, warnings: rules.warnings }
 }
 
 /**
@@ -81,14 +190,16 @@ export function normalizeSource(raw: unknown): { source?: SourceConfig; warning?
   }
   const kind = record.kind
 
-  const common = normalizeCommon(record)
+  const normalized = normalizeCommon(record)
+  const common = normalized.common
   if (!common) return { warning: `来源 ${id}：缺少 id 或 label，已丢弃` }
 
   // 允许的键 = 公共字段 + 本 kind 的专属字段 + kind 自身。
   // 早先漏了 kind，导致每条来源都被警告「字段 kind 不适用」——测试当场抓到了。
   const allowed = new Set<string>([...Object.keys(common), ...KIND_SPECIFIC_FIELDS[kind], 'kind'])
   const ignored = Object.keys(record).filter(key => !allowed.has(key) && record[key] !== undefined)
-  const warnings: string[] = []
+  // 规则级告警先放进来：它们描述的是「这条来源的配置有毛病」，和字段级告警同一去向。
+  const warnings: string[] = [...normalized.warnings]
   if (ignored.length > 0) {
     warnings.push(`来源 ${id}（${kind}）：字段 ${ignored.join(' / ')} 不适用于该类型，已忽略`)
   }

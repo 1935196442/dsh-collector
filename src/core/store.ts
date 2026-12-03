@@ -79,6 +79,17 @@ export class FileStore {
     return await this.facts.count(category)
   }
 
+  /**
+   * 自然键总数（`keys/**​/current.json` 的个数）。
+   *
+   * 这是**索引有效性判定的唯一正确基准**：索引一行对应一个自然键。
+   * 别改用 `factCount()` —— 它数的是事实文件，同一键的每个 revision 各占一个，
+   * 一比就把有修订的索引永久判成 stale（详见 `store/factIndex.ts` 的 `load()`）。
+   */
+  async keyCount(): Promise<number> {
+    return await this.facts.keyCount()
+  }
+
   async revisionCount(): Promise<number> {
     return await this.facts.revisionCount()
   }
@@ -87,10 +98,10 @@ export class FileStore {
 
   /**
    * 读事实索引（已按 keyHash 去重到最新 revision）。
-   * @param aliveFacts 磁盘上的事实文件总数，用来判断索引是否落后。
+   * @param aliveKeys 磁盘上的自然键数，用来判断索引是否落后（与索引同口径）。
    */
-  async loadFactIndex(aliveFacts?: number): Promise<LoadOutcome> {
-    return await this.facts.index.load(aliveFacts)
+  async loadFactIndex(aliveKeys?: number): Promise<LoadOutcome> {
+    return await this.facts.index.load(aliveKeys)
   }
 
   /** 从事实文件重建索引，返回写入行数。 */
@@ -98,9 +109,14 @@ export class FileStore {
     return await this.facts.rebuildIndex()
   }
 
-  /** 陈旧行过多时压缩索引，返回是否真的重建了。 */
+  /** 陈旧行过多时压缩索引，返回是否真的重建了。基准是事实**文件**数，不是键数。 */
   async compactFactIndex(aliveFacts: number): Promise<boolean> {
     return await this.facts.index.compactIfNeeded(aliveFacts)
+  }
+
+  /** 索引覆盖的自然键数。诊断用；查询主路径不需要（`load()` 内部已判定落后）。 */
+  async countFactIndexKeys(): Promise<number> {
+    return await this.facts.index.countKeys()
   }
 
   // ---- 归档 ---------------------------------------------------------------

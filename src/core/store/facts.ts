@@ -120,23 +120,37 @@ export class FactRepo {
         const revision = (current?.revision ?? 0) + 1
         const factId = `${keyHash.slice(0, 16)}-r${revision}`
         const stored: FactRecord = { ...fact, keyHash, factId, revision }
-        // 三个文件并行写：父目录上面已经确保存在，写文件彼此无依赖。
-        // 顺序安全性由「current.json 才是权威指针」保证 —— 事实文件先落、指针后换，
-        // 读方永远只会看到「指针指向的文件」或「旧指针 + 新孤儿文件」，不会读到半条事实。
-        await Promise.all([
-          writeJsonAtomic(join(factDir, `${factId}.json`), stored, true),
-          writeJsonAtomic(currentPath, { revision, factId, fingerprint, updatedAt: stored.ingestedAt }, true),
-          appendLine(join(keyDir, 'revisions.ndjson'), JSON.stringify({
-            revision, factId, at: stored.ingestedAt, archiveId: stored.rawArchiveId,
-          }), true),
-        ])
+        // ---- 写入顺序（顺序对，不能并行）----------------------------------
+        // 每个 write 自身是“写临时文件 + 原子重命名”，但**彼此之间**不保证顺序。
+        // 曾用 Promise.all 同时写三者，会出现 current.json 已换成指向新 factId、
+        // 而事实文件的重命名还没发生 —— 此刻进程被杀，指针就指向一个不存在的文件，
+        // latest() 直接返回 undefined，这正是“指针是权威状态”这条保证的反例。
+        //
+        // 现在严格按「事实先落 → 指针后换 → 日志最后」执行，各步失败后允许留下的东西：
+        //   ① 事实文件失败：什么都没留下，指针仍是旧的 —— 调用方收到错误可安全重试。
+        //   ② current.json 失败：留下一个孤儿事实文件（没人指向的 .json）。
+        //      旧指针完好，查询不受影响；孤儿只占空间，下次 rebuild 索引时会被收进来。
+        //   ③ revisions.ndjson 失败：指针已生效、数据已可查，但审计流水缺这一条。
+        //      这里**照样向调用方抛错**（按约定：写入没有完整落盘就不算成功），
+        //      重试时会因指纹相同而幂等返回当前 revision，不会多造一个版本。
+        //   ④ 索引追加失败：静默降级（内部吞掉），下次查询发现落后会重建。
+        // 任何一步都不会留下「指针指向不存在的文件」—— 这是硬边界。
+        await writeJsonAtomic(join(factDir, `${factId}.json`), stored, true)
+        await writeJsonAtomic(currentPath, { revision, factId, fingerprint, updatedAt: stored.ingestedAt }, true)
+        await appendLine(join(keyDir, 'revisions.ndjson'), JSON.stringify({
+          revision, factId, at: stored.ingestedAt, archiveId: stored.rawArchiveId,
+        }), true)
         // 索引追加排在事实落盘之后、且在同一把锁内：保证「索引有这行 ⇒ 事实文件存在」。
-        // 追加失败是非致命的（index.append 内部吞掉），下一次查询会回退扫目录并重建。
         await this.index.append(stored)
         // 写入代数在**全部落盘之后**才自增。顺序反了的话，外部观察者可能看到
         // 「代数已前进、但索引行还没写进去」的中间态，从而误判索引落后。
         this.epoch += 1
         return { inserted: true, revision, factId }
+      } catch (error) {
+        // 写入没完整落盘就不能算成功：指针已经换掉也不用回滚（旧数据依然可查，新指针指向的
+        // 文件也已落盘），但要让调用方知道「这次写完可能缺日志」，由上层决定是否记告警。
+        this.epoch += 1
+        throw error
       } finally {
         await release()
       }
@@ -148,6 +162,20 @@ export class FactRepo {
     const current = await readJson<CurrentPointer>(join(keyDir, 'current.json'))
     if (!current) return undefined
     return await readJson<FactRecord>(join(this.root, 'facts', category, shard, `${current.factId}.json`))
+  }
+
+  /**
+   * 自然键总数 —— 数 `keys/**​/current.json` 的个数，**不是**数事实文件。
+   *
+   * 这是索引有效性判定的基准：索引一行覆盖一个自然键，所以只有用「键数」才能同口径比较。
+   * 曾经错用 `count()`（事实文件数、把每个 revision 都算一个）去比索引的键数，
+   * 结果只要发生过一次修订，索引就被永久判成 stale。详见 `factIndex.ts` 的 `load()`。
+   */
+  async keyCount(): Promise<number> {
+    const files = await listFiles(join(this.root, 'keys'), FACT_SCAN_DEPTH)
+    let keys = 0
+    for (const file of files) if (file.endsWith('current.json')) keys += 1
+    return keys
   }
 
   async count(category?: Category): Promise<number> {

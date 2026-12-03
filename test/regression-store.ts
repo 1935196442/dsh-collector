@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ArchiveMeta, Category, ExecutionRecord, SourceState } from '../src/core/contract.ts'
@@ -195,6 +195,77 @@ function archiveMeta(archiveId: string, fetchedAt: string, category: Category = 
     await store.reset()
     assert.ok(store.factVersion > afterWrite, 'reset 也必须推进代数，页面不能看到已删数据')
     ok('存储分层：factVersion 由装配层透出，写入/reset 语义与拆分前一致')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+// ---- 6. 索引有效性：修订不应把索引判成 stale ------------------------------
+
+{
+  const dir = await tempDir('stale')
+  try {
+    const store = new FileStore({ root: dir })
+    await store.init()
+
+    // 同一个自然键写三次 → 3 个事实文件，但只有 1 个自然键。
+    // 旧实现拿「索引键数(1)」比「事实文件数(3)」，恒判 stale，每次查询都重建 + 扫全库。
+    await store.writeFact(seed('market', 'k1', 1))
+    await store.writeFact(seed('market', 'k1', 2))
+    await store.writeFact(seed('market', 'k1', 3))
+    await store.writeFact(seed('market', 'k2', 9))
+
+    assert.equal(await store.revisionCount(), 4, '4 个事实文件（k1 三个修订 + k2 一个）')
+    assert.equal(await store.keyCount(), 2, '只有 2 个自然键')
+
+    const outcome = await store.loadFactIndex(await store.keyCount())
+    assert.equal(outcome.kind, 'ok', `有修订时索引仍须可用，实际 ${outcome.kind}（${'detail' in outcome ? outcome.detail : ''}）`)
+    if (outcome.kind === 'ok') {
+      assert.equal(outcome.entries.length, 2, '去重后应只剩每个键的最新 revision')
+      const k1 = outcome.entries.find(entry => entry.nk === 'k1')
+      assert.equal(k1?.rev, 3, 'k1 必须取到第 3 版')
+    }
+
+    // 反方向不能放过：磁盘上多了一个键、索引没跟上 → 必须判 stale。
+    // 正常写入会同步追加索引，所以这里模拟「索引追加失败」的现场：
+    // 先重建一次把索引拉齐，再直接把索引文件覆盖成只含 k1/k2 的旧内容。
+    await store.rebuildFactIndex()
+    await store.writeFact(seed('market', 'k3', 1))
+    const indexPath = join(dir, 'facts', 'index.ndjson')
+    const kept = (await readFile(indexPath, 'utf8'))
+      .split('\n')
+      .filter(line => line.trim() !== '' && !line.includes('"k3"'))
+    await writeFile(indexPath, `${kept.join('\n')}\n`, 'utf8')
+    const stale = await store.loadFactIndex(await store.keyCount())
+    assert.equal(stale.kind, 'stale', '索引落后于磁盘时必须判 stale，宁可慢也不能漏数据')
+
+    ok('存储分层：索引有效性按自然键数判定——有修订不失真，真落后仍会被抓到')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+// ---- 7. 写入顺序：指针永不指向不存在的事实文件 ----------------------------
+
+{
+  const dir = await tempDir('order')
+  try {
+    const store = new FileStore({ root: dir })
+    await store.init()
+
+    // 并发写同一批键，随后逐个走 latest()：只要写入顺序错（指针先换、事实后落），
+    // 必然能抓到「指针存在但指向的文件读不到」的情况。
+    const keys = Array.from({ length: 12 }, (_, i) => `ord${i}`)
+    await Promise.all(keys.flatMap(key => [1, 2, 3].map(rev => store.writeFact(seed('market', key, rev)))))
+
+    for (const key of keys) {
+      const latest = await store.latestFact('market', key)
+      assert.ok(latest, `键 ${key} 的指针必须指向一个真实存在的事实文件`)
+      assert.equal(latest?.revision, 3, `键 ${key} 应停在最后一版`)
+    }
+    assert.equal(await store.factCount('market'), keys.length * 3, '每个键 3 个修订文件都应落盘')
+
+    ok('存储分层：事实→指针→日志顺序写入，指针永远指向已落盘的事实文件')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

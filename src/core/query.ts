@@ -10,8 +10,8 @@
  *   | 20 000 |   170 ms |   5 315 ms | 31×  |
  *
  * 索引路径的成本构成（2 万条时）值得记下来：`buildFilters` + 读索引 + 解析 2 万行 JSON
- * 约 100 ms，剩下 60~77 ms 花在 `store.factCount()` 那次目录遍历上 —— 见下面 queryViaIndex
- * 里的注释，这是当前已知的最大单项开销。
+ * 约 100 ms，剩下 60~77 ms 花在 `store.keyCount()` 那次 `keys/` 目录遍历上 ——
+ * 见下面 queryViaIndex 里的注释，这是当前已知的最大单项开销。
  *
  * 为什么还要保留回退路径：索引是可重建的缓存，不是唯一真相。盘上的事实可能由
  * 老版本插件写入（那时还没有索引），也可能被手工拷进来。没有回退就变成「数据在、查不出来」。
@@ -130,24 +130,24 @@ async function queryViaIndex(
   input: QueryInput,
   filters: Filters,
 ): Promise<QueryResult | undefined> {
-  // 用「事实文件数」当基准判断索引是否落后。这一次 walk 也是回退路径本来就要付的成本，
-  // 但索引可用时它就能省下成千上万次 readFile —— 换来的是几十毫秒 vs 几秒。
+  // 基准必须是**自然键数**（keys/ 下 current.json 的个数），和索引“一行一个键”同口径。
+  // 曾经用 factCount()（事实文件数）当基准：同一键有修订就多个文件，
+  // 索引覆盖的键数<文件数 → 恒判 stale → 每次查询都重建+扫全库，索引彻底失效。
   //
-  // 【已知可优化】20 000 条时这一次遍历约 62~77 ms，占索引查询总耗时（170 ms）的 40%，
-  // 是索引路径上唯一与数据量线性相关的成本（`bench/fact-count.mjs` 可单独测）。
-  // 优化方向：用进程内写入代数 `store.factVersion` 记账 —— 代数没变说明本进程没写过，
-  // 索引不可能因本进程而落后，可以跳过遍历；只在「代数变了」或「本进程首次查询」时校准一次。
-  // 没现在做，是因为它依赖「数据目录只由本进程写入」这个假设，需要单独验证一遍
-  // （含测试里多实例指向同一目录的情形），不适合塞进这次收尾。
-  const aliveFacts = await store.factCount()
-  if (aliveFacts === 0) {
+  // 【已知可优化】这一遍遍历仍是索引路径上唯一与数据量线性相关的成本
+  // （`bench/fact-count.mjs` 可单独测）。优化方向：用进程内写入代数 `store.factVersion`
+  // 记账 —— 代数没变说明本进程没写过，索引不可能因本进程而落后，可以跳过遍历；
+  // 只在「代数变了」或「本进程首次查询」时校准一次。没现在做，是因为它依赖
+  // 「数据目录只由本进程写入」这个假设，需要单独验证（含多实例同目录的测试情形）。
+  const aliveKeys = await store.keyCount()
+  if (aliveKeys === 0) {
     // 空库：索引里也不该有东西。直接返回空结果，省掉一次读文件。
     return buildResult(input, filters, [], 'index')
   }
 
-  const outcome = await store.loadFactIndex(aliveFacts)
+  const outcome = await store.loadFactIndex(aliveKeys)
   if (outcome.kind !== 'ok') {
-    // 落后/缺失/损坏都顺手重建一次：重建成本 ≈ 一次全库扫描，而回退路径同样要扫。
+    // 缺失 / 落后 / 损坏：顺手重建一次。重建成本 ≈ 一次全库扫描，而回退路径同样要扫。
     // 重建失败不阻断（只读磁盘、权限问题），下一句照样走回退。
     await store.rebuildFactIndex().catch(() => 0)
     return undefined

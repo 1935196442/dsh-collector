@@ -147,4 +147,77 @@ const BASE = { id: 'x', label: 'X', category: 'market', enabled: true }
   ok(`判别联合：${SOURCE_KINDS.length} 种 kind 都在专属字段表里登记`)
 }
 
+// ---- 8. 质量规则逐项校验 ----------------------------------------------------
+
+{
+  // 合法规则原样保留（含原 id，因为 quality.rules 里上报的就是它）。
+  const good = normalizeSource({
+    ...BASE,
+    kind: 'demo',
+    rules: [
+      { id: 'need-price', kind: 'required', field: 'price' },
+      { id: 'price-band', kind: 'range', field: 'price', min: 0, max: 1e6 },
+      { id: 'only-max', kind: 'range', field: 'price', max: 100 },
+      { id: 'no-jump', kind: 'jump', field: 'price', maxJumpPct: 20 },
+    ],
+  })
+  assert.ok(good.source, '合法规则不应影响来源本身')
+  assert.equal(good.source!.rules!.length, 4, '4 条合法规则都要留下')
+  assert.equal(good.source!.rules![1].id, 'price-band', 'id 必须原样保留')
+  assert.equal(good.source!.rules![3].maxJumpPct, 20)
+
+  // 各类坏规则：一律丢弃 + 告警，且不污染其余合法规则。
+  const cases: Array<{ name: string; rule: unknown; hint: string }> = [
+    { name: '未知 kind', rule: { id: 'r1', kind: 'rnage', field: 'p', min: 1 }, hint: 'kind' },
+    { name: 'required 缺 field', rule: { id: 'r2', kind: 'required' }, hint: 'required' },
+    { name: 'range 缺 field', rule: { id: 'r3', kind: 'range', min: 1 }, hint: 'range' },
+    { name: 'range 的 min 不是数值', rule: { id: 'r4', kind: 'range', field: 'p', min: 'abc' }, hint: 'min' },
+    { name: 'range 上下限颠倒', rule: { id: 'r5', kind: 'range', field: 'p', min: 10, max: 1 }, hint: 'min' },
+    { name: 'range 无边界', rule: { id: 'r6', kind: 'range', field: 'p' }, hint: 'min' },
+    { name: 'jump 缺 maxJumpPct', rule: { id: 'r7', kind: 'jump', field: 'p' }, hint: 'maxJumpPct' },
+    { name: 'jump 的 maxJumpPct 为 0', rule: { id: 'r8', kind: 'jump', field: 'p', maxJumpPct: 0 }, hint: 'maxJumpPct' },
+    { name: '缺 id', rule: { kind: 'range', field: 'p', max: 1 }, hint: 'id' },
+    { name: '不是对象', rule: 'range', hint: '对象' },
+  ]
+  for (const item of cases) {
+    const { source, warning } = normalizeSource({ ...BASE, kind: 'demo', rules: [item.rule] })
+    assert.ok(source, `坏规则不该连累整条来源（${item.name}）`)
+    assert.equal(source?.rules?.length, 0, `坏规则必须被丢弃：${item.name}`)
+    assert.ok(warning && warning.includes(item.hint), `必须留下告警且提到「${item.hint}」：${item.name}，实际 ${warning}`)
+  }
+
+  // 同 id 重复：只留第一条，并在告警里说明。
+  const dup = normalizeSource({
+    ...BASE,
+    kind: 'demo',
+    rules: [
+      { id: 'same', kind: 'required', field: 'a' },
+      { id: 'same', kind: 'required', field: 'b' },
+    ],
+  })
+  assert.equal(dup.source!.rules!.length, 1, '同 id 只保留第一条')
+  assert.equal(dup.source!.rules![0].field, 'a')
+  assert.ok(dup.warning?.includes('重复'), '重复 id 必须告警')
+
+  // 合法与非法混在一起：只丢坏的。
+  const mixed = normalizeSource({
+    ...BASE,
+    kind: 'demo',
+    rules: [
+      { id: 'ok1', kind: 'range', field: 'p', min: 0, max: 10 },
+      { id: 'bad', kind: 'range', field: 'p', min: 9, max: 1 },
+      { id: 'ok2', kind: 'jump', field: 'p', maxJumpPct: 5 },
+    ],
+  })
+  assert.deepEqual(mixed.source!.rules!.map(rule => rule.id), ['ok1', 'ok2'], '只丢弃坏规则')
+
+  // rules 不是数组：整组忽略并告警，来源本身保留。
+  const notArray = normalizeSource({ ...BASE, kind: 'demo', rules: { id: 'x' } })
+  assert.ok(notArray.source, 'rules 类型错不应丢弃来源')
+  assert.equal(notArray.source!.rules!.length, 0)
+  assert.ok(notArray.warning?.includes('不是数组'), 'rules 非数组必须告警')
+
+  ok('判别联合：质量规则逐项校验——坏规则丢弃并告警，好规则原样保留')
+}
+
 console.log(`\n${passed} source config checks passed.`)
