@@ -109,6 +109,50 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
       return await engine.selfcheck(payload.deep === true ? 'deep' : 'quick')
     },
 
+    /**
+     * 连通性诊断：真正打一次网络，判断「每个来源现在能不能到达」。
+     *
+     * 与 overview 分开的理由：overview 每 20 秒被轮询一次，而这里每个来源最坏要等 8 秒超时。
+     * 塞进 overview 就等于把面板钉在超时上。用户点「诊断」才走这条，结果缓存 5 分钟。
+     */
+    async diagnose(payload): Promise<unknown> {
+      const engine = await deps.engine()
+      const sources = engine.listSources()
+      const only = typeof payload.source === 'string' && payload.source !== '' ? payload.source : undefined
+      const targets = only ? sources.filter(source => source.id === only) : sources
+      if (targets.length === 0) throw new Error(`未知来源：${only ?? '(全部)'}`)
+      return { probes: await engine.probe(targets, true), dataDir: engine.dataDir }
+    },
+
+    /** 归档原文：把「数据从哪来」摊开给用户看。 */
+    async archiveDetail(payload): Promise<unknown> {
+      const archiveId = typeof payload.archiveId === 'string' ? payload.archiveId.trim() : ''
+      if (!archiveId) throw new Error('缺少 archiveId')
+      const engine = await deps.engine()
+      const maxBytes = Number(payload.maxBytes)
+      return await engine.archiveDetail(
+        archiveId,
+        Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : undefined,
+      )
+    },
+
+    /**
+     * 切换来源开关。
+     *
+     * 刻意只接受 (source, enabled) 两个字段：不接受整份 sources 数组。
+     * 接受整份数组看起来更灵活，实际是把「配置合并」这件危险的事交给了浏览器，
+     * 两次并发请求就会互相覆盖。单个来源、单个布尔值，写入语义是幂等的。
+     * 浏览器侧传 sourceId，旧调用方/验收用例可能传 source，两种键都认。
+     */
+    async toggleSource(payload): Promise<unknown> {
+      const rawId = typeof payload.sourceId === 'string' ? payload.sourceId : payload.source
+      const sourceId = typeof rawId === 'string' ? rawId.trim() : ''
+      if (!sourceId) throw new Error('缺少 source')
+      if (typeof payload.enabled !== 'boolean') throw new Error('enabled 必须是布尔值')
+      const engine = await deps.engine()
+      return await engine.toggleSource(sourceId, payload.enabled)
+    },
+
     async query(payload): Promise<unknown> {
       const engine = await deps.engine()
       return await engine.query(queryInput(payload))
@@ -135,6 +179,12 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
       // 而不是和其它失败一样弹红条、还写一条 warn 日志。
       if (error instanceof CollectorError && error.code === 'COLLECTOR_BUSY') {
         return failure('busy', error.message)
+      }
+      if (error instanceof CollectorError && error.code === 'COLLECTOR_READONLY') {
+        return failure('readonly', error.message)
+      }
+      if (error instanceof CollectorError && error.code === 'COLLECTOR_CONFLICT') {
+        return failure('conflict', error.message)
       }
       return failure('failed', errorMessage(error))
     }

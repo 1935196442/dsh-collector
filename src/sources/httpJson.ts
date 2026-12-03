@@ -44,6 +44,7 @@ export function createHttpJsonAdapter(source: HttpJsonSource): SourceAdapter {
         maxBodyBytes: context.maxBodyBytes,
         headers,
         signal: context.signal,
+        proxyUrl: context.proxyUrl,
       })
       return {
         request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
@@ -94,6 +95,9 @@ export function createHttpJsonAdapter(source: HttpJsonSource): SourceAdapter {
           retryLimit: 0,
           maxBodyBytes: context.maxBodyBytes,
           signal: context.signal,
+          // 探测必须走同一条出口：漏传 proxyUrl 会让「配了代理的用户」在诊断里
+          // 看到假阴性 —— 采集是通的，诊断却说连不上，用户就去改本来没问题的配置。
+          proxyUrl: context.proxyUrl,
         })
         return { ok: response.status < 400, status: response.status }
       } catch (error) {

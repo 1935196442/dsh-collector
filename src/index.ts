@@ -37,6 +37,8 @@ export interface CollectorConfig {
   maxBackfillDays: VolatileLike<number>
   archiveRetentionDays: VolatileLike<number>
   maxBodyBytes: VolatileLike<number>
+  /** HTTP 代理；境外来源在境内必须靠它。 */
+  proxyUrl?: VolatileLike<string>
   archiveRetentionByCategory?: VolatileLike<Partial<Record<Category, number>>>
   dataDir?: string
   sources: VolatileLike<SourceConfig[]>
@@ -54,6 +56,10 @@ export const Config = z.object({
   archiveRetentionDays: retention(1).default(90).volatile(),
   // 单响应上限，防止异常/被投毒的来源把进程内存打满。默认 20 MiB。
   maxBodyBytes: z.number().step(1024 * 1024).min(1024 * 1024).max(512 * 1024 * 1024).default(20 * 1024 * 1024).volatile(),
+  // 境外来源（Binance / OKX）在境内直连普遍超时，必须给一个出口。
+  // 留空表示直连；只在配置里出现，不读环境变量里的 HTTP_PROXY —— 宿主进程的代理
+  // 往往是内部 RPC 通道，拿去访问公网只会 502，反而把「不通」伪装成「通」。
+  proxyUrl: z.string().description('代理地址，如 http://127.0.0.1:7890（HTTP）或 socks5://127.0.0.1:7891（SOCKS5）；留空直连').default('').volatile(),
   archiveRetentionByCategory: z.object({
     market: retention(1),
     news: retention(1),
@@ -139,6 +145,7 @@ function settingsOf(config: CollectorConfig, normalize = normalizeSources): Coll
     maxBackfillDays: read(config.maxBackfillDays, 7),
     archiveRetentionDays: read(config.archiveRetentionDays, 90),
     maxBodyBytes: read(config.maxBodyBytes, 20 * 1024 * 1024),
+    proxyUrl: (read<string>(config.proxyUrl as VolatileLike<string>, '') ?? '').trim() || undefined,
     archiveRetentionByCategory: byCategory && typeof byCategory === 'object' ? byCategory : {},
     sources: normalize(read(config.sources, [])),
   }
@@ -210,6 +217,70 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     return { configured: Boolean(process.env[ref]) }
   }
 
+  // ---- 来源开关写通道（settings 服务的 volatile mutate） ----------------------
+
+  interface SettingsMutateOp {
+    op: 'set' | 'unset'
+    path: string[]
+    value?: unknown
+  }
+
+  interface SettingsServiceLike {
+    describe?: () => Array<{ ns: string; revision?: number }>
+    mutate?: (ns: string, ops: SettingsMutateOp[], expectedRevision?: number) => Promise<void>
+  }
+
+  /**
+   * 本插件在 settings 里的命名空间：即 profile 里的 entry id。
+   * cordis-plugin-loader 给 Fiber 补了 entry 字段，类型上不一定可见，这里防御性读取。
+   */
+  function pluginNs(): string | undefined {
+    const fiber = (ctx as unknown as { fiber?: { entry?: { id?: string } } }).fiber
+    const id = fiber?.entry?.id
+    return typeof id === 'string' && id !== '' ? id : undefined
+  }
+
+  const settingsService = serviceOf<SettingsServiceLike>(ctx, 'settings')
+  // 判定时只看服务上是否存在 mutate 函数；调用时必须走属性访问（settingsService.mutate(...)），
+  // 保留接收者 this —— SettingsForms.mutate 内部依赖 this.write(...)，摘出方法引用会丢 this 抛 TypeError。
+  const persistSourceEnabled = typeof settingsService?.mutate === 'function' && pluginNs()
+    ? async (sourceId: string, enabled: boolean): Promise<{ sources: SourceConfig[]; warning?: string }> => {
+        const ns = pluginNs() as string
+        // 必须在最新配置里找下标：volatile 字段随时可能被别人改，用面板发来的下标去写，
+        // 等于把「过期位置」当成「当前位置」，会改错来源。
+        const current = normalizeSourcesImpl(read(config.sources, [])).sources
+        const index = current.findIndex(source => source.id === sourceId)
+        if (index < 0) throw new Error(`未知来源：${sourceId}`)
+
+        let expectedRevision: number | undefined
+        try {
+          const described = typeof settingsService!.describe === 'function' ? settingsService!.describe() : []
+          expectedRevision = described.find(item => item.ns === ns)?.revision
+        } catch {
+          expectedRevision = undefined
+        }
+
+        try {
+          await settingsService!.mutate!(ns, [
+            { op: 'set', path: ['sources', String(index), 'enabled'], value: enabled },
+          ], expectedRevision)
+        } catch (error) {
+          // 不是「失败」，是「有人先改了」。让用户重试一次即可，不要惊吓式红条。
+          if ((error as { code?: string } | undefined)?.code === 'SETTINGS_CONFLICT') {
+            throw new CollectorError('COLLECTOR_CONFLICT', '配置已被其他页面修改，请刷新后重试')
+          }
+          throw error
+        }
+
+        // mutate 之后 volatile 值可能尚未反映；照实返回重新归一化读到的那份，不造假。
+        const normalized = normalizeSourcesImpl(read(config.sources, []))
+        return {
+          sources: normalized.sources,
+          warning: normalized.warnings.length > 0 ? normalized.warnings.join('；') : undefined,
+        }
+      }
+    : undefined
+
   const runtime = {
     settings: () => settingsOf(config, normalizeSourcesWithLog),
     dataDir,
@@ -217,6 +288,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     resolveSecret,
     describeSecret,
     createAdapter,
+    ...(persistSourceEnabled ? { persistSourceEnabled } : {}),
   }
 
   ctx.effect(() => () => {
@@ -238,6 +310,10 @@ export function apply(ctx: Context, config: CollectorConfig): void {
       selfcheck: (mode: 'quick' | 'deep' = 'quick') => engine.selfcheck(mode),
       archives: (limit = 20) => engine.archives(limit),
       executions: (limit = 20) => engine.executions(limit),
+      /** 读归档原文：外部插件要复核「这条事实来自哪个响应」时用。 */
+      archiveDetail: (archiveId: string, maxBytes?: number) => engine.archiveDetail(archiveId, maxBytes),
+      /** 连通性探测：结果同样走 5 分钟缓存，force 可强制刷新。 */
+      probe: (force = false) => engine.probe(engine.listSources(), force),
     }
     try {
       // cordis 4：provide 归当前 fiber 所有，插件卸载时自动撤销。

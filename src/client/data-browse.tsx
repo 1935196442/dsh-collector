@@ -48,6 +48,28 @@ interface Rpc {
 export interface DataBrowseProps {
   rpc?: Rpc
   t?: Translate
+  /**
+   * 下钻入口带的预设条件。
+   *
+   * 为什么不复用 BrowseFilters：面板只知道「来源 id 和类别」，
+   * 不知道「看几天、看多少条」。硬塞一个完整的 BrowseFilters 进来，
+   * 面板就得复制一份默认值常量 —— 而那份常量一改两边就不同步。
+   * 只在首次挂载时生效（useState 惰性初始化），用户随后改筛选不会被父组件重渲染打回。
+   */
+  preset?: { sourceId?: string; category?: string; symbol?: string; days?: number }
+  /** 顶部提示条：告诉用户「你现在看的是这一个来源」，并给一个「看全部」的出口。 */
+  scopeLabel?: string
+  onClearScope?: () => void
+}
+
+interface BrowseSource {
+  sourceId: string
+  label: string
+  category: string
+}
+
+interface OverviewLike {
+  status: { sources: BrowseSource[] }
 }
 
 // ---- 主组件 -----------------------------------------------------------------
@@ -56,18 +78,42 @@ export function DataBrowse(props: DataBrowseProps) {
   const t = props.t ?? getTranslate()
   const rpc = props.rpc
 
-  const [filters, setFilters] = useState<BrowseFilters>({ category: '', symbol: '', source: '', days: 7, limit: 100 })
+  const [filters, setFilters] = useState<BrowseFilters>(() => ({
+    category: props.preset?.category ?? '',
+    symbol: props.preset?.symbol ?? '',
+    source: props.preset?.sourceId ?? '',
+    days: props.preset?.days ?? 7,
+    limit: 100,
+  }))
   const [result, setResult] = useState<QueryResult | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [sources, setSources] = useState<BrowseSource[]>([])
   const alive = useRef(true)
 
   useEffect(() => {
     alive.current = true
     return () => { alive.current = false }
   }, [])
+
+  // 来源下拉复用 overview 的 status.sources（含未启用的）；拿不到就退化成只显示「全部」，
+  // 不阻断查询 —— 这是辅助筛选项，不是查询的前置条件。
+  useEffect(() => {
+    if (!rpc) return
+    let alive2 = true
+    void (async () => {
+      try {
+        const res = await rpc.call<OverviewLike>('/collector', 'overview', { limit: 1 })
+        if (!alive2 || res?.ok !== true) return
+        setSources(res.value?.status.sources ?? [])
+      } catch {
+        // 下拉拿不到来源清单时保留「全部来源」一项即可。
+      }
+    })()
+    return () => { alive2 = false }
+  }, [rpc])
 
   const runQuery = useCallback(async (): Promise<void> => {
     if (!rpc) {
@@ -212,6 +258,7 @@ export function DataBrowse(props: DataBrowseProps) {
       <FilterBar
         t={t}
         value={filters}
+        sources={sources}
         loading={loading}
         onChange={patchFilters}
         onSubmit={() => { void runQuery() }}
@@ -221,7 +268,11 @@ export function DataBrowse(props: DataBrowseProps) {
       {loading && !result && <p className="dcx-muted">{t('browse.loading')}</p>}
 
       {result && !loading && facts.length === 0 && (
-        <p className="dcx-muted">{t('browse.empty')}</p>
+        <p className="dcx-muted">
+          {filters.source
+            ? t('browse.emptyForSource', { s: filters.source, d: filters.days })
+            : t('browse.empty')}
+        </p>
       )}
 
       {result && facts.length > 0 && (

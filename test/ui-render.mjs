@@ -62,6 +62,18 @@ const overview = {
         gapHint: undefined,
       },
       {
+        // 境外来源：网络根本到不了。面板必须说「网络不通」，不能只说「失败」。
+        sourceId: 'binance-btc-1h',
+        label: 'Binance BTC 1小时 K线',
+        category: 'market',
+        kind: 'binance',
+        enabled: true,
+        health: 'unknown',
+        consecutiveFailures: 0,
+        blocked: 'network',
+        blockedDetail: '域名解析失败，当前网络可能无法访问该站点（ENOTFOUND）',
+      },
+      {
         sourceId: 'news-feed',
         label: '公告订阅',
         category: 'news',
@@ -131,6 +143,30 @@ function childText(children) {
   return Array.isArray(children) ? children[0] : children
 }
 
+/**
+ * 递归收集子树里的纯文本。React 元素自带 `_owner`（fiber 引用），
+ * 不能 JSON.stringify props.children；这里只沿 props.children 下钻，碰不到 _owner。
+ */
+function plainText(children) {
+  if (children == null) return ''
+  if (typeof children === 'string' || typeof children === 'number') return String(children)
+  if (Array.isArray(children)) return children.map(plainText).join('')
+  if (typeof children === 'object' && children.props) return plainText(children.props.children)
+  return ''
+}
+
+/** 取出一个 select 实例下的全部 option 元素（递归展平嵌套数组子节点）。 */
+function selectOptions(inst) {
+  const out = []
+  const walk = children => {
+    if (children == null) return
+    if (Array.isArray(children)) { children.forEach(walk); return }
+    if (children.type === 'option') out.push(children)
+  }
+  walk(inst.props.children)
+  return out
+}
+
 function findButton(root, label) {
   return root.findAllByType('button').find(inst => childText(inst.props.children) === label)
 }
@@ -143,21 +179,47 @@ await act(async () => {
 
 const text = JSON.stringify(tree.toJSON())
 assert.ok(text.includes('demo-market'), '来源 id 应出现在页面上')
-assert.ok(text.includes('kpi.facts'), '概览应渲染')
-assert.ok(text.includes('archive.replay'), '归档重放按钮应存在')
+// 三段式：连接结论一句话、来源清单一表、低频入口一行
+assert.ok(text.includes('conn.blockedOnly'), '首屏应先给「能不能采到」的结论')
+assert.ok(text.includes('state.blockedNetwork'), '网络不通必须与采集失败分开表达')
+assert.ok(text.includes('state.disabled'), '未启用的来源也要在表里，不能隐身')
+assert.ok(text.includes('foot.exec'), '低频入口收在底部一行')
+assert.ok(text.includes('dash.run'), '每个来源都要能单独采集')
+assert.ok(text.includes('toggle.enable'), '未启用来源（news-feed）行应显示「启用」开关')
+assert.ok(text.includes('toggle.disable'), '已启用来源行应显示「停用」开关')
+assert.ok(!text.includes('dcx-kpi'), 'KPI 四宫格不应再占据首屏')
 assert.equal(calls[0][0], '/collector')
 assert.equal(calls[0][1], 'overview')
-console.log('PASS 采集台渲染：来源、概览、归档与 RPC 调用')
+console.log('PASS 采集台渲染：连接结论、来源清单、阻断与失败分栏')
 
-// ---- 数据浏览：切到第二个 tab，懒挂载 DataBrowse ----------------------------
+// ---- T1：点未启用来源的开关，RPC 应收到 toggleSource { sourceId, enabled } ----
 
-const browseBtn = findButton(tree.root, 'browse.tab.browse')
-assert.ok(browseBtn, '应存在「数据浏览」tab 按钮')
-const collectBtn = findButton(tree.root, 'browse.tab.collect')
-assert.ok(collectBtn, '应存在「采集」tab 按钮')
-
+const enableBtn = tree.root.findAllByType('button').find(inst => childText(inst.props.children) === 'toggle.enable')
+assert.ok(enableBtn, '应存在「启用」开关按钮')
 await act(async () => {
-  browseBtn.props.onClick()
+  enableBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await new Promise(resolve => setTimeout(resolve, 0))
+})
+const toggleCall = calls.find(item => item[1] === 'toggleSource')
+assert.ok(toggleCall, '点击开关后应发起 toggleSource RPC')
+assert.equal(toggleCall[0], '/collector')
+assert.deepEqual(toggleCall[2], { sourceId: 'news-feed', enabled: true })
+console.log('PASS T1：来源行开关发起 toggleSource，载荷为 sourceId + enabled')
+
+// ---- T3 B：从 demo-market 来源行下钻，首次 query 即带 source/category 预设 ----
+
+const rowBody = tree.root.findAllByType('div').find(inst =>
+  inst.props.role === 'button' && plainText(inst.props.children).includes('demo-market'))
+assert.ok(rowBody, '应存在 demo-market 来源行（可展开的行体）')
+await act(async () => {
+  rowBody.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+})
+const drillBtn = findButton(tree.root, 'detail.browse')
+assert.ok(drillBtn, '展开区应存在「看这批数据」按钮')
+await act(async () => {
+  drillBtn.props.onClick()
   await new Promise(resolve => setTimeout(resolve, 0))
   await new Promise(resolve => setTimeout(resolve, 0))
 })
@@ -165,13 +227,45 @@ await act(async () => {
 const browseText = JSON.stringify(tree.toJSON())
 
 const queryCall = calls.find(item => item[1] === 'query')
-assert.ok(queryCall, '切到浏览页后应发起 query RPC')
+assert.ok(queryCall, '进入数据浏览后应发起 query RPC')
 assert.equal(queryCall[0], '/collector')
 for (const key of ['from', 'to', 'limit', 'order']) {
   assert.ok(Object.hasOwn(queryCall[2], key), `query 载荷应包含 ${key}`)
 }
 assert.equal(queryCall[2].limit, 100)
-console.log('PASS 数据浏览：query RPC 按契约 QueryInput 发起')
+assert.equal(queryCall[2].source, 'demo-market', '下钻首次查询必须带 source=demo-market，不能先发空条件查询')
+assert.equal(queryCall[2].category, 'market', '下钻首次查询应带预设类别')
+console.log('PASS T3 B：从来源行下钻，首次 query 即带 source/category 预设')
+
+// ---- T3 A：点「看全部来源」清除范围，DataBrowse 重挂载并按空条件重新查询 ----
+
+const queryCountBeforeClear = calls.filter(item => item[1] === 'query').length
+const clearScopeBtn = findButton(tree.root, 'browse.scope.clear')
+assert.ok(clearScopeBtn, '下钻后应存在「看全部来源」清除按钮')
+await act(async () => {
+  clearScopeBtn.props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await new Promise(resolve => setTimeout(resolve, 0))
+})
+const clearQueries = calls.filter(item => item[1] === 'query').slice(queryCountBeforeClear)
+const clearQuery = clearQueries[clearQueries.length - 1]
+assert.ok(clearQuery, '清除范围后应重新发起一次 query')
+assert.equal(Object.hasOwn(clearQuery[2], 'source'), false, '清除后的新查询不应再带 source 条件')
+const afterClearText = JSON.stringify(tree.toJSON())
+assert.ok(!afterClearText.includes('browse.scope'), '清除后范围提示条应消失')
+console.log('PASS T3 A：清除范围后重挂载，新查询不带 source，提示条消失')
+
+// ---- T3 C：来源下拉覆盖配置里全部来源（含未启用的 news-feed） ----
+
+const sourceSelect = tree.root.findAllByType('select').find(inst =>
+  selectOptions(inst).some(option => option.props.value === 'news-feed'))
+assert.ok(sourceSelect, '浏览筛选栏应存在来源下拉')
+const sourceOptions = selectOptions(sourceSelect)
+const sourceOptionValues = sourceOptions.filter(option => option.props.value !== '')
+assert.equal(sourceOptionValues.length, overview.status.sources.length, '来源下拉的来源项数应等于配置来源数（含未启用）')
+assert.ok(sourceOptions.some(option => option.props.value === 'news-feed'), '下拉必须包含未启用的 news-feed')
+assert.equal(sourceOptions[0].props.value, '', '首项应为「全部来源」')
+console.log(`PASS T3 C：来源下拉 ${sourceOptionValues.length} 个来源项，含未启用来源`)
 
 const canvases = []
 walkNodes(tree.toJSON(), item => { if (item.type === 'canvas') canvases.push(item) })
@@ -254,6 +348,70 @@ assert.ok(configText.includes('field.enabled'))
 assert.ok(configText.includes('demo-market'))
 console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
 
+// ---- T3 D：overview 失败不阻断查询，下拉只剩「全部来源」 ----
+
+{
+  const callsD = []
+  const rpcD = {
+    async call(channel, method, payload) {
+      callsD.push([channel, method, payload])
+      if (method === 'overview') return { ok: false, error: { code: 'collector/failed', message: 'overview unavailable' } }
+      if (method === 'query') return { ok: true, value: queryResult }
+      return { ok: false, error: { code: 'unknown', message: 'unknown endpoint' } }
+    },
+  }
+  let browseTree
+  await act(async () => {
+    browseTree = create(React.createElement(module.DataBrowse, { rpc: rpcD, t: key => key }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const selectD = browseTree.root.findAllByType('select').find(inst =>
+    plainText(inst.props.children).includes('browse.source.all'))
+  assert.ok(selectD, 'overview 失败时浏览页仍应渲染筛选栏')
+  const optionsD = selectOptions(selectD)
+  assert.equal(optionsD.filter(option => option.props.value !== '').length, 0, 'overview 失败时下拉不应有任何来源项')
+  assert.ok(callsD.some(item => item[1] === 'query'), 'overview 失败不能阻断 query 发起')
+  console.log('PASS T3 D：overview 失败降级为仅「全部来源」，查询照常发起')
+  await act(async () => { browseTree.unmount() })
+}
+
+// ---- T1 B：只读部署降级——开关禁用 + 常驻提示，不假装成功、不额外重载 ----
+
+{
+  const callsB = []
+  const rpcB = {
+    async call(channel, method, payload) {
+      callsB.push([channel, method, payload])
+      if (method === 'overview') return { ok: true, value: overview }
+      if (method === 'toggleSource') return { ok: false, error: { code: 'collector/readonly', message: '当前部署不支持从采集台写配置' } }
+      return { ok: false, error: { code: 'unknown', message: 'unknown endpoint' } }
+    },
+  }
+  let readonlyTree
+  await act(async () => {
+    readonlyTree = create(React.createElement(module.CollectorDashboard, { rpc: rpcB, t: key => key }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const overviewBefore = callsB.filter(item => item[1] === 'overview').length
+  const enableBtnB = readonlyTree.root.findAllByType('button').find(inst => childText(inst.props.children) === 'toggle.enable')
+  assert.ok(enableBtnB, '只读面板也应渲染来源行开关按钮')
+  await act(async () => {
+    enableBtnB.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const readonlyText = JSON.stringify(readonlyTree.toJSON())
+  assert.ok(readonlyText.includes('toggle.readonly'), '只读部署应在连接条显示常驻提示')
+  const enableBtnBAfter = readonlyTree.root.findAllByType('button').find(inst => childText(inst.props.children) === 'toggle.enable')
+  assert.equal(enableBtnBAfter.props.disabled, true, '只读下降级后开关按钮必须禁用')
+  assert.equal(enableBtnBAfter.props.title, 'toggle.readonly', '只读下按钮 title 应换成只读提示')
+  assert.equal(callsB.filter(item => item[1] === 'overview').length, overviewBefore, '只读失败后不应走 load(true) 重载，不假装成功')
+  console.log('PASS T1 B：只读降级——开关禁用、提示常驻、无额外 overview 重载')
+  await act(async () => { readonlyTree.unmount() })
+}
+
 // ---- 索引退化提示 ---------------------------------------------------------
 //
 // 索引有四条退化路径（文件不存在 / 落后 / 损坏行过多 / 无有效行），任意一条触发，
@@ -269,16 +427,19 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
     '走索引（常态）时不应显示退化提示，否则每次查询都在喊狼来了',
   )
 
-  // 把同一个 mock 对象的 source 改成 scan，触发一次重新查询。
+  // 把同一个 mock 对象的 source 改成 scan，关掉抽屉再打开触发一次重新查询。
+  // 三段式里「全部数据」是底部入口，打开即挂载 DataBrowse，收起即卸载 —— 重新打开就是重新查询。
   queryResult.source = 'scan'
-  const browseBtn2 = findButton(tree.root, 'browse.tab.collect')
-  const browseBtn3 = findButton(tree.root, 'browse.tab.browse')
+  const closeBtn = findButton(tree.root, 'drawer.close')
+  assert.ok(closeBtn, '抽屉应有关闭入口')
   await act(async () => {
-    browseBtn2.props.onClick()
+    closeBtn.props.onClick()
     await new Promise(resolve => setTimeout(resolve, 0))
   })
+  const browseBtn2 = findButton(tree.root, 'foot.browse')
+  assert.ok(browseBtn2, '收起后底部入口应仍在')
   await act(async () => {
-    browseBtn3.props.onClick()
+    browseBtn2.props.onClick()
     await new Promise(resolve => setTimeout(resolve, 0))
     await new Promise(resolve => setTimeout(resolve, 0))
   })

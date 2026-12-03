@@ -83,6 +83,16 @@ export interface SourceExecution {
   rejected: number
   suspicious: number
   error?: { code: string; message: string }
+  /**
+   * 本次「响应里确实有记录、但一条都没能解析出来」。
+   *
+   * 单独立字段而不是塞进 error：error 表示请求链断了，emptyShape 表示对方换了结构。
+   * 后者是最危险的一类故障 —— 早先它被判成 success，界面上显示健康，实际一条数据没进。
+   * 保留在成功记录里也方便对比「上一次有数据是什么时候」。
+   */
+  emptyShape?: { reason: string; bodyBytes: number }
+  /** 本次解析正常、但落在请求窗口内的记录为 0（如整点前几十秒采小时线）。正常情况，不算失败。 */
+  windowEmpty?: boolean
 }
 
 export interface ExecutionRecord {

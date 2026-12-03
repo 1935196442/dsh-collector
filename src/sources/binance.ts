@@ -46,6 +46,7 @@ export function createBinanceAdapter(source: BinanceSource): SourceAdapter {
         headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
         signal: context.signal,
         minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+        proxyUrl: context.proxyUrl,
       })
       return {
         request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
@@ -111,6 +112,7 @@ export function createBinanceAdapter(source: BinanceSource): SourceAdapter {
           headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
           signal: context.signal,
           minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+          proxyUrl: context.proxyUrl,
         })
         return { ok: response.status < 400, status: response.status }
       } catch (error) {

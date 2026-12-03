@@ -23,11 +23,12 @@ export interface BrowseFilters {
 export function FilterBar(props: {
   t: Translate
   value: BrowseFilters
+  sources: { sourceId: string; label: string }[]
   loading: boolean
   onChange: (patch: Partial<BrowseFilters>) => void
   onSubmit: () => void
 }) {
-  const { t, value, loading, onChange, onSubmit } = props
+  const { t, value, sources, loading, onChange, onSubmit } = props
   return (
     <div className="browse-filters">
       <label className="browse-field">
@@ -43,9 +44,14 @@ export function FilterBar(props: {
         <span>{t('browse.filter.symbol')}</span>
         <input value={value.symbol} placeholder="BTCUSDT" onChange={event => onChange({ symbol: event.target.value })} />
       </label>
-      <label className="browse-field">
+      <label className="browse-field" title={t('browse.filter.source.hint')}>
         <span>{t('browse.filter.source')}</span>
-        <input value={value.source} placeholder="source-id" onChange={event => onChange({ source: event.target.value })} />
+        <select value={value.source} onChange={event => onChange({ source: event.target.value })}>
+          <option value="">{t('browse.source.all')}</option>
+          {sources.map(item => (
+            <option key={item.sourceId} value={item.sourceId}>{item.label}</option>
+          ))}
+        </select>
       </label>
       <label className="browse-field">
         <span>{t('browse.filter.days')}</span>

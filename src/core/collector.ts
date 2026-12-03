@@ -8,15 +8,16 @@ import { join } from 'node:path'
 import { ArchiveService } from './archive.ts'
 import {
   CONTRACT_VERSION, PARSER_VERSION, PLUGIN_VERSION,
-  type Category, type ExecutionRecord, type ExecutionStatus, type FactRecord,
+  type ArchiveMeta, type Category, type ExecutionRecord, type ExecutionStatus, type FactRecord,
   type SourceExecution, type SourceState, type TriggerKind,
 } from './contract.ts'
 import { normalizeFact } from './parse.ts'
 import { validateFact } from './quality.ts'
 import { runQuery, type QueryInput, type QueryResult } from './query.ts'
 import {
-  classifyError, gapHint, healthOf,
-  type CredentialStatus, type SelfcheckCheck, type SelfcheckReport, type SourceStatus, type StatusAlert, type StatusReport,
+  classifyError, emptyShapeOf, gapHint, healthOf,
+  type ConnectivityProbe, type CredentialStatus, type SelfcheckCheck, type SelfcheckReport,
+  type SourceStatus, type StatusAlert, type StatusReport,
 } from './report.ts'
 import { FileStore } from './store.ts'
 import type { SourceAdapter, SourceConfig } from '../sources/types.ts'
@@ -25,6 +26,29 @@ import { createAdapter } from '../sources/registry.ts'
 import {
   CollectorError, ensureDir, errorMessage, newExecId, nowIso, removeTree,
 } from './util.ts'
+
+/** 连通性探测缓存时长：5 分钟。够短，坏掉能及时发现；够长，轮询不会把界面卡在超时上。 */
+const PROBE_TTL_MS = 5 * 60_000
+/** 归档原文预览上限：64 KiB。够看清结构与前若干条记录，又不至于把面板撑爆。 */
+const ARCHIVE_PREVIEW_BYTES = 64 * 1024
+
+/**
+ * 判断一条错误信息是否属于「请求没出门」。
+ *
+ * 只看文本而不看错误对象，是因为 probe 的返回是 `{ ok, message }` 这种脱敏后的形状，
+ * 错误码在适配器边界就丢了。这几个关键词对应 fetch.ts 里 BLOCKED 的几种成因。
+ *
+ * 超时单独归为阻断、不归「来源故障」：境外站点在境内被防火墙丢包时的典型表现就是
+ * SYN 发出去没有回音 —— fetch 看到的只是超时，和「对方服务器卡了」在文本上一模一样。
+ * 但这两种情况用户动作完全不同：前者要配代理，后者等一会儿就好。
+ * 判据是「连不通」而非「慢」，海外域名的超时基本只能是前者。
+ * 宁可把偶发的慢判成阻断（界面上仍写清是超时，用户可自行判断），
+ * 也不要把「被墙」判成「来源故障」，让用户对着一个永远好不了的红点重试。
+ */
+function isBlockingMessage(message: string | undefined): boolean {
+  if (!message) return false
+  return /超时|不可达|解析失败|连接被拒|无法建立|代理|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|fetch failed|EPROTO|ETIMEDOUT|证书|TIMEOUT/.test(message)
+}
 
 export interface Logger {
   debug(message: string, ...args: unknown[]): void
@@ -43,6 +67,8 @@ export interface CollectorSettings {
   archiveRetentionDays: number
   /** 单个响应的最大字节数，防止异常来源把内存打满；缺省 20 MiB。 */
   maxBodyBytes: number
+  /** HTTP 代理地址；境外来源（Binance/OKX）在境内只有靠它才能采到。 */
+  proxyUrl?: string
   /** 按类别覆盖归档保留天数；未列出的类别沿用 archiveRetentionDays。 */
   archiveRetentionByCategory?: Partial<Record<Category, number>>
   sources: SourceConfig[]
@@ -62,6 +88,15 @@ export interface EngineRuntime {
    * 缺省时回落到内置 registry，仅为兼容既有测试装配。
    */
   createAdapter?(source: SourceConfig): SourceAdapter
+
+  /**
+   * 切换单个来源的启用状态，返回写入后**重新归一化**的完整来源列表。
+   *
+   * 刻意做成可选：引擎在测试里被大量直接构造（`CollectorEngine.create(runtime)`），
+   * 强制要求提供一个持久化通道会让 20 多个既有用例全部要改。缺省时
+   * toggleSource 抛 COLLECTOR_READONLY，界面据此显示为只读 —— 比假装成功要好。
+   */
+  persistSourceEnabled?(sourceId: string, enabled: boolean): Promise<{ sources: SourceConfig[]; warning?: string }>
 }
 
 export interface CollectInput {
@@ -83,6 +118,8 @@ export class CollectorEngine {
   private disposed = false
   /** 正在跑的实采任务；同一时刻只允许一个，见 collect() 的说明。 */
   private inFlight: Promise<ExecutionRecord> | undefined
+  /** 连通性探测缓存：状态页每 20 秒轮询，不能每次都打网络。 */
+  private readonly probeCache = new Map<string, ConnectivityProbe>()
 
   private constructor(
     private readonly runtime: EngineRuntime,
@@ -249,6 +286,7 @@ export class CollectorEngine {
         timeoutMs: settings.defaultTimeoutMs,
         retryLimit: settings.retryLimit,
         maxBodyBytes: source.maxBodyBytes ?? settings.maxBodyBytes,
+        proxyUrl: settings.proxyUrl,
         signal: options.signal ?? new AbortController().signal,
         resolveSecret: this.runtime.resolveSecret,
       })
@@ -278,6 +316,11 @@ export class CollectorEngine {
       record.counts.parsed = capped.length
       exec.counts.parsed += capped.length
 
+      // 零结果不再一律记成功。判据与三种情况的区分见 report.ts 的 emptyShapeOf。
+      const emptyShape = emptyShapeOf(capped.length, raw.body.byteLength)
+      record.windowEmpty = capped.length === 0
+      if (emptyShape) record.emptyShape = emptyShape
+
       const ingest = await this.ingest(exec, source, capped, archived.meta.archiveId, options.signal)
       record.counts.written = ingest.written
       record.rejected = ingest.rejected
@@ -286,6 +329,26 @@ export class CollectorEngine {
       exec.counts.written += ingest.written
       exec.counts.rejected += ingest.rejected
       exec.counts.suspicious += ingest.suspicious
+      // parsed 只记「真正进了校验流程并落库」的条数：被质量规则拦下的已计入 rejected，
+      // 再从 parsed 里扣掉，否则「解析 12 条、写入 0 条、拒绝 12 条」这种全灭看起来像成功了一半。
+      exec.counts.parsed -= ingest.rejected
+      record.counts.parsed = Math.max(0, record.counts.parsed - ingest.rejected)
+
+      // 响应里有记录却一条都认不出：这是结构漂移，不是「这段时间没数据」。
+      // 必须当场判失败，否则状态页会一直显示健康，用户以为在采、其实库里没进东西。
+      // 适配器自己抛的「响应缺少 records 数组」也是同一类事：结构变了，不是数据变了。
+      // 一并收成 EMPTY_PARSE，界面与告警才能用一个分支处理。
+      if (emptyShape) {
+        const error = { code: 'EMPTY_PARSE', message: emptyShape.reason }
+        record.status = 'failed'
+        record.finishedAt = nowIso()
+        record.error = error
+        exec.errors.push({ code: error.code, message: error.message, sourceId: source.id })
+        exec.counts.failed += 1
+        await this.updateState(source, { ok: false, execId: exec.execId, at: record.finishedAt, error })
+        this.runtime.logger.warn('[collector] 来源 %s 解析为空：%s', source.id, error.message)
+        return record
+      }
 
       record.status = 'success'
       record.finishedAt = nowIso()
@@ -302,7 +365,8 @@ export class CollectorEngine {
       const cancelled = options.signal?.aborted === true || /取消/.test(message)
       record.status = cancelled ? 'cancelled' : 'failed'
       record.finishedAt = nowIso()
-      record.error = { code: classifyError(message), message }
+      const code = classifyError(message)
+      record.error = { code: code === 'PARSE_FAILED' ? 'EMPTY_PARSE' : code, message }
       exec.errors.push({ code: record.error.code, message, sourceId: source.id })
       exec.counts.failed += 1
       await this.updateState(source, { ok: false, execId: exec.execId, at: record.finishedAt, error: record.error })
@@ -425,6 +489,11 @@ export class CollectorEngine {
 
   // ---- 归档与执行记录（给界面用） -------------------------------------------
 
+  /** 当前配置下的全部来源（只读快照），供诊断与状态页使用。 */
+  listSources(): SourceConfig[] {
+    return this.runtime.settings().sources
+  }
+
   hasSource(sourceId: string): boolean {
     return this.runtime.settings().sources.some(source => source.id === sourceId)
   }
@@ -455,6 +524,114 @@ export class CollectorEngine {
     return await runQuery(this.store, input)
   }
 
+  // ---- 连通性 -------------------------------------------------------------
+
+  /**
+   * 探测来源是否可达。结果缓存 5 分钟，避免状态页轮询把界面卡在超时上。
+   *
+   * 为什么需要这一层：`health` 只能说「上次采集失败了」，说不出「为什么失败」。
+   * 境外来源在境内直连时，失败原因是 DNS/连接被阻断，重试一万次也没用；
+   * 而来源返回 500 时，等一会儿再试就好了。两者在旧界面里是同一种红色，用户无从判断。
+   */
+  async probe(sources: SourceConfig[], force = false): Promise<ConnectivityProbe[]> {
+    const now = Date.now()
+    const settings = this.runtime.settings()
+    const tasks = sources.map(async (source) => {
+      const cached = this.probeCache.get(source.id)
+      if (!force && cached && now - Date.parse(cached.checkedAt) < PROBE_TTL_MS) return cached
+      const checkedAt = nowIso()
+      const started = Date.now()
+      let result: ConnectivityProbe
+      try {
+        const adapter = this.adapterFor(source)
+        if (!adapter.probe) {
+          result = {
+            sourceId: source.id, label: source.label, kind: source.kind,
+            ok: true, message: '该来源不支持连通性探测（采集时才发请求）', checkedAt, forced: force,
+          }
+        } else {
+          const probed = await adapter.probe({
+            from: new Date(now - 3_600_000),
+            to: new Date(now),
+            timeoutMs: Math.min(settings.defaultTimeoutMs, 8000),
+            retryLimit: 0,
+            maxBodyBytes: source.maxBodyBytes ?? settings.maxBodyBytes,
+            proxyUrl: settings.proxyUrl,
+            signal: new AbortController().signal,
+            resolveSecret: this.runtime.resolveSecret,
+          })
+          result = {
+            sourceId: source.id, label: source.label, kind: source.kind,
+            ok: probed.ok,
+            status: probed.status,
+            message: probed.message,
+            blocking: probed.ok ? undefined : isBlockingMessage(probed.message),
+            latencyMs: Date.now() - started,
+            checkedAt,
+            forced: force,
+          }
+        }
+      } catch (error) {
+        const message = errorMessage(error)
+        result = {
+          sourceId: source.id, label: source.label, kind: source.kind,
+          ok: false,
+          message,
+          blocking: isBlockingMessage(message),
+          latencyMs: Date.now() - started,
+          checkedAt,
+          forced: force,
+        }
+      }
+      this.probeCache.set(source.id, result)
+      return result
+    })
+    return await Promise.all(tasks)
+  }
+
+  /**
+   * 切换来源开关。
+   *
+   * 返回**写入后重新归一化**的完整来源列表：调用方（面板）拿它直接刷新界面，
+   * 不必再发一次 overview。这也顺带解决一个隐蔽问题 —— 用户可能在别处
+   * 改过配置，这里返回的是真实生效的那份，而不是面板自己拼的乐观值。
+   */
+  async toggleSource(sourceId: string, enabled: boolean): Promise<{ ok: true; sources: SourceConfig[] }> {
+    if (!this.runtime.persistSourceEnabled) {
+      throw new CollectorError('COLLECTOR_READONLY', '当前环境不支持从采集台写配置，请到插件配置页修改')
+    }
+    // 未知来源必须在写之前拦（拿当前 settings 比对），不能靠写完之后归一化去丢——
+    // 否则用户看到「保存成功」但来源没了。
+    const known = new Set(this.runtime.settings().sources.map(source => source.id))
+    if (!known.has(sourceId)) throw new Error(`未知来源：${sourceId}`)
+    const { sources, warning } = await this.runtime.persistSourceEnabled(sourceId, enabled)
+    if (warning) this.runtime.logger.warn(`[collector] 切换 ${sourceId} 后配置告警：${warning}`)
+    return { ok: true, sources }
+  }
+
+  // ---- 归档原文 -----------------------------------------------------------
+
+  /**
+   * 读归档原文：证明「这条数据是从哪个 URL、哪个响应、哪几个字节来的」。
+   *
+   * 数据早就在盘上（`ArchiveMeta` 有 request / httpStatus / bytes / sha256），
+   * 只是从来没对外暴露过，于是用户只能看到「写入 12 条」，看不到 12 条从哪来。
+   */
+  async archiveDetail(
+    archiveId: string,
+    maxBytes = ARCHIVE_PREVIEW_BYTES,
+  ): Promise<{ meta: ArchiveMeta; preview: string; truncated: boolean; contentType?: string }> {
+    const { meta, body } = await this.archive.read(archiveId)
+    const limit = Math.max(256, Math.min(Math.floor(maxBytes) || ARCHIVE_PREVIEW_BYTES, ARCHIVE_PREVIEW_BYTES))
+    const sliced = body.subarray(0, limit)
+    return {
+      meta,
+      preview: sliced.toString('utf8'),
+      truncated: body.byteLength > limit,
+      contentType: meta.contentType,
+    }
+  }
+
   // ---- 状态 ---------------------------------------------------------------
 
   async status(): Promise<StatusReport> {
@@ -475,6 +652,15 @@ export class CollectorEngine {
           }
         : undefined
 
+      // 只把「已有缓存」的探测结果带进状态：status() 是轮询接口，绝不能在这里发请求。
+      // 没有缓存就不给 blocked，界面显示「未探测」，由用户点按钮或首次采集被动填充。
+      const probe = this.probeCache.get(source.id)
+      const blocked: SourceStatus['blocked'] = credential && !credential.configured
+        ? 'auth'
+        : probe && !probe.ok && probe.blocking
+          ? 'network'
+          : undefined
+
       sources.push({
         sourceId: source.id,
         label: source.label,
@@ -490,6 +676,13 @@ export class CollectorEngine {
         latestAgeMinutes: ageMinutes,
         gapHint: gapHint(source, state, settings.enabled),
         credential,
+        blocked,
+        blockedDetail: blocked === 'auth'
+          ? `凭据 ${credential?.ref ?? ''} 未配置`
+          : blocked === 'network'
+            ? probe?.message
+            : undefined,
+        probeAt: probe?.checkedAt,
       })
     }
 
@@ -607,6 +800,7 @@ export class CollectorEngine {
             timeoutMs: Math.min(settings.defaultTimeoutMs, 8000),
             retryLimit: 0,
             maxBodyBytes: source.maxBodyBytes ?? settings.maxBodyBytes,
+        proxyUrl: settings.proxyUrl,
             signal: new AbortController().signal,
             resolveSecret: this.runtime.resolveSecret,
           })

@@ -55,6 +55,7 @@ export function createEmNewsAdapter(source: EmNewsSource): SourceAdapter {
         headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
         signal: context.signal,
         minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+        proxyUrl: context.proxyUrl,
       })
       return {
         request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
@@ -137,6 +138,7 @@ export function createEmNewsAdapter(source: EmNewsSource): SourceAdapter {
           headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
           signal: context.signal,
           minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+          proxyUrl: context.proxyUrl,
         })
         return { ok: response.status < 400, status: response.status }
       } catch (error) {

@@ -123,6 +123,8 @@ export interface FetchContext {
   signal: AbortSignal
   /** 响应体字节上限；省略时 fetch 层用默认 20 MiB。 */
   maxBodyBytes?: number
+  /** HTTP 代理地址（如 http://127.0.0.1:7890）；缺省直连。境外来源在境内必须靠它。 */
+  proxyUrl?: string
   resolveSecret: (ref: string) => Promise<string | undefined>
 }
 
