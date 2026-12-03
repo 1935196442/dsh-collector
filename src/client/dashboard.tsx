@@ -46,7 +46,16 @@ interface StatusReport {
   dataDir: string
   sources: SourceStatus[]
   recentExecutions: { execId: string; trigger: string; status: string; startedAt: string; finishedAt?: string }[]
-  storage: { archiveFiles: number; archiveBytes: number; facts: number; revisions: number }
+  storage: {
+    archiveFiles: number
+    archiveBytes: number
+    facts: number
+    revisions: number
+    /** 数据目录总占用字节；旧版宿主不下发时为 undefined，面板不渲染该段。 */
+    totalBytes?: number
+    /** 总占用是否超过阈值；与 totalBytes 一起由宿主侧计算下发。 */
+    overThreshold?: boolean
+  }
 }
 
 interface ArchiveMeta {
@@ -618,6 +627,11 @@ export function CollectorDashboard(props: DashboardProps) {
             <div className="dcx-foot-stats">
               <span>{t('foot.facts', { n: status.storage.facts })}</span>
               <span>{t('foot.archiveBytes', { s: fmtBytes(status.storage.archiveBytes) })}</span>
+              {status.storage.totalBytes !== undefined && (
+                <span className={status.storage.overThreshold ? 'dcx-warn-text' : undefined}>
+                  {t(status.storage.overThreshold ? 'foot.dataDirOver' : 'foot.dataDir', { s: fmtBytes(status.storage.totalBytes) })}
+                </span>
+              )}
               <span>{lastRun ? `${t('foot.lastRun')} ${fmtTime(lastRun.startedAt)} · ${t(`exec.${lastRun.status}`)}` : t('dash.executionsEmpty')}</span>
             </div>
           </footer>

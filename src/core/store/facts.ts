@@ -10,10 +10,14 @@
  * 避免单目录几万个文件让 readdir 变慢。
  */
 
-import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join, basename } from 'node:path'
 import type { Category, FactRecord } from '../contract.ts'
 import type { FactInput } from '../parse.ts'
-import { appendLine, ensureDir, listFiles, readJson, sha256, stableStringify, writeJsonAtomic } from '../util.ts'
+import {
+  appendLine, ensureDir, errorMessage, listFiles, readJson, sha256, stableStringify, writeJsonAtomic,
+} from '../util.ts'
 import { FactIndex } from './factIndex.ts'
 import { acquireFileLock, KeyedQueue } from './locks.ts'
 
@@ -63,6 +67,14 @@ function fingerprintOf(fact: FactInput): string {
 
 /** 事实遍历深度：facts/<cat>/<shard>/<id>.json 是 3 层，留足余量。 */
 const FACT_SCAN_DEPTH = 4
+
+/** 一条修订流水行（与 write 时追加的形状一致）。 */
+interface RevisionLine {
+  revision?: number
+  factId?: string
+  at?: string
+  archiveId?: string
+}
 
 export class FactRepo {
   /** 事实库的写入代数：每次成功写入 / reset 自增一次。 */
@@ -192,5 +204,119 @@ export class FactRepo {
   /** 从事实文件重建索引，返回写入行数。 */
   async rebuildIndex(): Promise<number> {
     return await this.index.rebuild()
+  }
+
+  /**
+   * 裁剪修订流水：只保留「归档还活着」或「仍是 current.json 指向的当前版本」的行。
+   *
+   * 裁剪边界（需求 2.3）：
+   *   - facts/**​/<factId>.json 永不删，本方法不碰事实文件；
+   *   - current.json 只读不改，facts/index.ndjson 也不动；
+   *   - 一行都裁不掉时不重写文件，避免状态页轮询之外的无意义 IO 抖动；
+   *   - 重写走临时文件 + 原子 rename，进程中断不会留下半行。
+   *
+   * **必须与 write 共用同一把 `fact-<keyHash>` 锁**（进程内队列 + 跨进程锁）。
+   * 裁剪是「读全文 → 过滤 → 重写」，写是「追加一行」；两者交错会丢数据：
+   *   ① 裁剪读完旧内容；② 采集追加了 revision N；③ 裁剪用旧内容 rename 覆盖，
+   *   N 那行就没了 —— 而写入方已经拿到 revision N 并当成功返回，审计流水从此缺一条，
+   *   且不会自愈（facts 文件还在，但流水补不回来）。实测已复现，故不省这把锁。
+   * 加锁后「读到的 current.revision」与「写回时的文件内容」处于同一临界区，
+   * 临界区内不会有人插入新行，覆盖是安全的。
+   *
+   * @param alive 归档存活判定（装配层注入 ArchiveRepo.alive，事实仓不直接依赖归档仓）。
+   * @returns 实际裁掉的行数；重写失败的行不计入。
+   */
+  async pruneRevisions(
+    alive: (archiveId: string) => Promise<boolean>,
+    onWarn?: (message: string) => void,
+  ): Promise<number> {
+    const files = (await listFiles(join(this.root, 'keys'), FACT_SCAN_DEPTH))
+      .filter(file => file.endsWith('revisions.ndjson'))
+    let pruned = 0
+    for (const file of files) {
+      // 从路径反推 keyHash：keys/<cat>/<shard>/<keyHash>/revisions.ndjson
+      const keyDir = dirname(file)
+      const keyHash = basename(keyDir)
+      const name = `fact-${keyHash}`
+      let count = 0
+      try {
+        count = await this.queue.run(name, async () => {
+          const release = await acquireFileLock(this.root, name)
+          try {
+            return await this.pruneOneKey(file, alive, onWarn)
+          } finally {
+            await release()
+          }
+        })
+      } catch (error) {
+        // 拿不到锁（5s 超时）说明该键正在高频写入，下一轮再裁就是了，不要中断整轮清理。
+        onWarn?.(`修订流水裁剪跳过（${keyDir}）：${errorMessage(error)}`)
+        continue
+      }
+      pruned += count
+    }
+    return pruned
+  }
+
+  /** 单个键的裁剪，调用方保证已持有 `fact-<keyHash>` 锁。返回裁掉的行数。 */
+  private async pruneOneKey(
+    file: string,
+    alive: (archiveId: string) => Promise<boolean>,
+    onWarn?: (message: string) => void,
+  ): Promise<number> {
+    const keyDir = dirname(file)
+    const current = await readJson<CurrentPointer>(join(keyDir, 'current.json'))
+    if (!current || typeof current.revision !== 'number') {
+      // current.json 缺失或损坏：跳过这个键，流水一行不动，也不去改指针。
+      onWarn?.(`跳过修订流水裁剪：current.json 缺失或损坏（${keyDir}）`)
+      return 0
+    }
+    let raw: string
+    try {
+      raw = await readFile(file, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0 // 流水本来就不存在
+      onWarn?.(`修订流水读取失败，跳过：${errorMessage(error)}`)
+      return 0
+    }
+    const lines = raw.split('\n').filter(line => line.trim() !== '')
+    const kept: string[] = []
+    let pruned = 0
+    for (const line of lines) {
+      let entry: RevisionLine | undefined
+      try {
+        entry = JSON.parse(line) as RevisionLine
+      } catch {
+        kept.push(line) // 半行/损坏行保守保留，不凭猜测删
+        continue
+      }
+      if (!entry || typeof entry !== 'object') {
+        kept.push(line)
+        continue
+      }
+      if (entry.revision === current.revision) {
+        kept.push(line)
+        continue
+      }
+      const archiveId = typeof entry.archiveId === 'string' ? entry.archiveId : ''
+      if (archiveId !== '' && await alive(archiveId)) {
+        kept.push(line)
+        continue
+      }
+      pruned += 1
+    }
+    if (kept.length === lines.length) return 0 // 一行没裁，不重写
+
+    const temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+    try {
+      await writeFile(temp, kept.length > 0 ? `${kept.join('\n')}\n` : '', 'utf8')
+      await rename(temp, file)
+      return pruned
+    } catch (error) {
+      // 重写失败：旧流水还在原位（rename 没发生），下一轮再试。
+      onWarn?.(`修订流水重写失败，保留原文件：${errorMessage(error)}`)
+      await rm(temp, { force: true }).catch(() => {})
+      return 0
+    }
   }
 }

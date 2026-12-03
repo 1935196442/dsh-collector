@@ -24,6 +24,7 @@ import { CollectorError } from '../src/core/util.ts'
 import { normalizeSources } from '../src/core/settings.ts'
 import { createCollectorRpc } from '../src/ui/rpc.ts'
 import type { SourceConfig } from '../src/sources/types.ts'
+import { createAdapter } from '../src/sources/registry.ts'
 
 const dataDir = await mkdtemp(join(tmpdir(), 'collector-toggle-'))
 
@@ -89,6 +90,7 @@ function makeEngine(world: World, extra: Partial<EngineRuntime> = {}): Promise<C
     logger: noopLogger,
     resolveSecret: async () => undefined,
     persistSourceEnabled: world.persist,
+    createAdapter,
     ...extra,
   })
 }
@@ -160,6 +162,7 @@ try {
       logger: noopLogger,
       resolveSecret: async () => undefined,
       persistSourceEnabled: conflictPersist,
+      createAdapter,
     })
     const rpc = createCollectorRpc({ engine: async () => engine, version: 'test', logger: { warn() {} } })
 

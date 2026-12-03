@@ -17,6 +17,7 @@ import { CollectorEngine, type CollectorSettings } from '../src/core/collector.t
 import { normalizeFact } from '../src/core/parse.ts'
 import { runQuery } from '../src/core/query.ts'
 import { FileStore } from '../src/core/store.ts'
+import { createAdapter } from '../src/sources/registry.ts'
 
 const CYCLES = Number(process.env.SOAK_CYCLES ?? 300)
 const KEYS = Number(process.env.SOAK_KEYS ?? 20)
@@ -51,6 +52,7 @@ const engine = await CollectorEngine.create({
   dataDir,
   logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
   resolveSecret: async () => undefined,
+  createAdapter,
 })
 
 let passed = 0

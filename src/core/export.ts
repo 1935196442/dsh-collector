@@ -28,9 +28,24 @@ function stringifyCell(value: unknown): string {
   return String(value)
 }
 
+/** 会被电子表格当公式起始的字符。tab / CR 也算：前导空白会被表格软件剥掉，剥完就露出公式前缀。 */
+const FORMULA_LEAD = /^[=+\-@\t\r]/
+/**
+ * 看起来是纯数值的字符串不需要防护（-1.5、+3、.5、1e-3 都是数，不是公式）。
+ * 负数必须靠这一条放行：否则数值列全变成 '-1.5，用户在 Excel 里求和会得到 0。
+ */
+const LOOKS_NUMERIC = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/
+
 /** RFC 4180：含逗号、引号、回车或换行的值整体加引号，内部引号翻倍。 */
 function escapeCsvCell(value: unknown): string {
-  const text = stringifyCell(value)
+  let text = stringifyCell(value)
+  // 防护只作用于字符串：number / boolean / null 等经 String() 转换后本就不会被当公式求值，
+  // 加前缀反而把数值列变成文本。前缀必须在 RFC4180 加引号之前加上：先加前缀再判断引号，
+  // 含逗号的单元格才会变成 "'=1+1, x"；顺序反过来会把单引号甩到引号外面，防护失效。
+  if (typeof value === 'string' && FORMULA_LEAD.test(text) && !LOOKS_NUMERIC.test(text)) {
+    // 前置单引号是 Excel 约定：显示原文本，不参与求值。
+    text = `'${text}`
+  }
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`
   return text
 }

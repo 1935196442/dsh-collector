@@ -5,7 +5,7 @@
  * 1. 并发互斥：第二个 collect() 必须带 COLLECTOR_BUSY 立刻拒绝，且第一个任务不受影响、
  *    结束后锁能释放、被拒的调用不留下半条执行记录。
  * 2. 适配器注入：core 只通过 runtime.createAdapter 构造适配器，注入的假适配器能被真实使用
- *    （不需要 registry，也不需要任何已有来源）。未注入时回落到内置 registry。
+ *    （不需要 registry，也不需要任何已有来源）。工厂是必填契约，装配方必须显式提供。
  * 3. 事实级索引：走索引路径时结果与扫目录路径**完全等价**、写入立即可见、索引缺失/落后时
  *    回退扫目录并自动重建、陈旧行过多时可压缩且不丢数据。
  *
@@ -25,6 +25,7 @@ import { FileStore } from '../src/core/store.ts'
 import { normalizeFact } from '../src/core/parse.ts'
 import { CollectorError, isCollectorError } from '../src/core/util.ts'
 import type { RawFetch, SourceAdapter, SourceConfig } from '../src/sources/types.ts'
+import { createAdapter as createRegistryAdapter } from '../src/sources/registry.ts'
 
 let passed = 0
 function ok(name: string): void {
@@ -91,7 +92,7 @@ function makeGatedAdapter(source: SourceConfig, candidates: CandidateFact[]) {
 function makeRuntime(
   dataDir: string,
   settings: () => CollectorSettings,
-  createAdapter?: (source: SourceConfig) => SourceAdapter,
+  createAdapter: (source: SourceConfig) => SourceAdapter,
 ): EngineRuntime {
   return {
     settings,
@@ -271,22 +272,26 @@ function makeCandidate(key: string, close: number): CandidateFact {
 }
 
 {
-  const dir = await tempDir('tier1-fallback')
+  const dir = await tempDir('tier1-registry')
   try {
-    // 未注入工厂时必须回落到内置 registry（既有测试就是这么装配的，不能破）。
+    // 显式注入 registry 工厂：demo 来源照常产出事实，与宿主装配路径一致。
     const demo: SourceConfig = { ...DEMO_SOURCE, id: 'builtin-demo', kind: 'demo' }
-    const engine = await CollectorEngine.create(makeRuntime(dir, () => baseSettings([demo])))
+    const engine = await CollectorEngine.create(
+      makeRuntime(dir, () => baseSettings([demo]), createRegistryAdapter),
+    )
     const exec = await engine.collect({ trigger: 'manual' })
     assert.equal(exec.status, 'success')
-    assert.ok(exec.counts.written > 0, '内置 registry 应该照常产出事实')
+    assert.ok(exec.counts.written > 0, 'registry 工厂造出的 demo 适配器应该照常产出事实')
 
-    // 未知 kind 且未注入工厂：registry 的穷尽检查必须照旧报错。
+    // 未知 kind 走 registry 工厂：穷尽检查必须照旧报错。
     const unknown: SourceConfig = { ...DEMO_SOURCE, id: 'unknown', kind: 'no-such-kind' as never }
-    const engine2 = await CollectorEngine.create(makeRuntime(dir, () => baseSettings([unknown])))
+    const engine2 = await CollectorEngine.create(
+      makeRuntime(dir, () => baseSettings([unknown]), createRegistryAdapter),
+    )
     const failed = await engine2.collect({ trigger: 'manual' })
     assert.equal(failed.status, 'failed')
     assert.match(failed.errors[0]?.message ?? '', /未知来源类型/)
-    ok('适配器注入：未注入时回落到内置 registry，未知 kind 仍被穷尽检查拒绝')
+    ok('适配器注入：显式注入 registry 工厂，未知 kind 仍被穷尽检查拒绝')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

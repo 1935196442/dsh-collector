@@ -14,6 +14,10 @@
 
 import assert from 'node:assert/strict'
 import { normalizeSource, normalizeSources } from '../src/core/settings.ts'
+import {
+  EXPECTED_INTERVAL_MINUTES_MAX, EXPECTED_INTERVAL_MINUTES_MIN,
+  MAX_BODY_BYTES_MAX, MAX_BODY_BYTES_MIN, MIN_INTERVAL_MS_MIN,
+} from '../src/core/limits.ts'
 import { DEFAULT_SOURCES } from '../src/sources/templates.ts'
 import { KIND_SPECIFIC_FIELDS, SOURCE_KINDS } from '../src/sources/types.ts'
 
@@ -218,6 +222,63 @@ const BASE = { id: 'x', label: 'X', category: 'market', enabled: true }
   assert.ok(notArray.warning?.includes('不是数组'), 'rules 非数组必须告警')
 
   ok('判别联合：质量规则逐项校验——坏规则丢弃并告警，好规则原样保留')
+}
+
+// ---- 9. 数值字段区间钳制：越界钳到边界并告警，合法值原样通过 -------------------
+
+{
+  const cases: Array<{ field: 'expectedIntervalMinutes' | 'minIntervalMs' | 'maxBodyBytes'; value: number; clamped: number }> = [
+    { field: 'expectedIntervalMinutes', value: 0, clamped: EXPECTED_INTERVAL_MINUTES_MIN },
+    { field: 'expectedIntervalMinutes', value: -5, clamped: EXPECTED_INTERVAL_MINUTES_MIN },
+    { field: 'expectedIntervalMinutes', value: 5000, clamped: EXPECTED_INTERVAL_MINUTES_MAX },
+    { field: 'minIntervalMs', value: -1000, clamped: MIN_INTERVAL_MS_MIN },
+    { field: 'maxBodyBytes', value: 0, clamped: MAX_BODY_BYTES_MIN },
+    { field: 'maxBodyBytes', value: 1e12, clamped: MAX_BODY_BYTES_MAX },
+  ]
+  for (const item of cases) {
+    const { source, warning } = normalizeSource({ ...BASE, kind: 'demo', [item.field]: item.value })
+    assert.ok(source, `越界值不应丢弃整条来源：${item.field}=${item.value}`)
+    assert.equal(
+      (source as unknown as Record<string, unknown>)[item.field], item.clamped,
+      `${item.field}=${item.value} 应钳到 ${item.clamped}`,
+    )
+    assert.ok(warning && warning.includes(item.field), `必须告警且提到字段 ${item.field}，实际 ${warning}`)
+    assert.ok(warning?.includes(String(item.clamped)), `告警要写出钳制后的边界值 ${item.clamped}，实际 ${warning}`)
+  }
+
+  // 列表级：告警汇总进 normalizeSources 的 warnings。
+  const { sources, warnings } = normalizeSources([{ ...BASE, id: 'clamp', kind: 'demo', expectedIntervalMinutes: 0 }])
+  assert.equal(sources.length, 1, '被钳制的来源仍要保留')
+  assert.equal(warnings.length, 1, '越界告警要汇总到列表级')
+  assert.match(warnings[0], /expectedIntervalMinutes/, '列表级告警字段名要保留')
+  ok('区间钳制：越界值钳到边界并留下告警，列表级汇总一致')
+}
+
+{
+  // 合法值原样通过，不产生额外告警。
+  const { source, warning } = normalizeSource({
+    ...BASE, kind: 'demo',
+    expectedIntervalMinutes: 15,
+    minIntervalMs: 2000,
+    maxBodyBytes: 5 * 1024 * 1024,
+  })
+  assert.ok(source)
+  assert.equal(source.expectedIntervalMinutes, 15)
+  assert.equal(source.minIntervalMs, 2000)
+  assert.equal(source.maxBodyBytes, 5 * 1024 * 1024)
+  assert.equal(warning, undefined, '合法配置不应产生告警')
+  ok('区间钳制：合法值原样通过，零告警')
+}
+
+{
+  // 未配置的字段保持 undefined：不塞默认值，也不为缺省告警。
+  const { source, warning } = normalizeSource({ ...BASE, kind: 'demo' })
+  assert.ok(source)
+  assert.equal(source.expectedIntervalMinutes, undefined, '缺省的 expectedIntervalMinutes 保持 undefined')
+  assert.equal(source.minIntervalMs, undefined, '缺省的 minIntervalMs 保持 undefined')
+  assert.equal(source.maxBodyBytes, undefined, '缺省的 maxBodyBytes 保持 undefined')
+  assert.equal(warning, undefined, '未配置字段不应告警')
+  ok('区间钳制：缺省字段保持 undefined，不塞默认值、不告警')
 }
 
 console.log(`\n${passed} source config checks passed.`)

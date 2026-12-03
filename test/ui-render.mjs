@@ -84,7 +84,7 @@ const overview = {
       },
     ],
     recentExecutions: [],
-    storage: { archiveFiles: 3, archiveBytes: 4096, facts: 12, revisions: 14 },
+    storage: { archiveFiles: 3, archiveBytes: 4096, facts: 12, revisions: 14, totalBytes: 8192, overThreshold: true },
   },
   archives: [
     { archiveId: 'demo-market/2026-11-28/abc123', sourceId: 'demo-market', category: 'market', fetchedAt: '2026-11-28T06:05:00.000Z', bytes: 2048 },
@@ -184,6 +184,8 @@ assert.ok(text.includes('conn.blockedOnly'), '首屏应先给「能不能采到�
 assert.ok(text.includes('state.blockedNetwork'), '网络不通必须与采集失败分开表达')
 assert.ok(text.includes('state.disabled'), '未启用的来源也要在表里，不能隐身')
 assert.ok(text.includes('foot.exec'), '低频入口收在底部一行')
+assert.ok(text.includes('foot.dataDirOver'), '超阈值时底部一行应提示清理归档或调整保留期')
+assert.ok(text.includes('dcx-warn-text'), '超阈值告警沿用既有 warn 文案配色，不新造组件')
 assert.ok(text.includes('dash.run'), '每个来源都要能单独采集')
 assert.ok(text.includes('toggle.enable'), '未启用来源（news-feed）行应显示「启用」开关')
 assert.ok(text.includes('toggle.disable'), '已启用来源行应显示「停用」开关')

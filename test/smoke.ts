@@ -9,6 +9,7 @@ import { validateFact } from '../src/core/quality.ts'
 import { FileStore } from '../src/core/store.ts'
 import { normalizeFact } from '../src/core/parse.ts'
 import { createCollectorRpc } from '../src/ui/rpc.ts'
+import { createAdapter } from '../src/sources/registry.ts'
 
 const dataDir = await mkdtemp(join(tmpdir(), 'dsh-collector-'))
 const logs: string[] = []
@@ -46,6 +47,7 @@ const engine = await CollectorEngine.create({
     error: message => logs.push(message),
   },
   resolveSecret: async () => undefined,
+  createAdapter,
 })
 
 let passed = 0

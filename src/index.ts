@@ -13,6 +13,11 @@ import {
   CollectorEngine, type CollectorSettings, type CredentialStatus, type Logger,
 } from './core/collector.ts'
 import { PLUGIN_VERSION } from './core/contract.ts'
+import {
+  DATA_SIZE_WARN_BYTES_DEFAULT, DATA_SIZE_WARN_BYTES_MAX, DATA_SIZE_WARN_BYTES_MIN,
+  EXEC_RETENTION_DAYS_DEFAULT, MAX_BODY_BYTES_MAX, MAX_BODY_BYTES_MIN,
+  RETENTION_DAYS_MAX, RETENTION_DAYS_MIN,
+} from './core/limits.ts'
 import type { QueryInput, QueryResult } from './core/query.ts'
 import { CollectorError, errorMessage } from './core/util.ts'
 import { registerCollectorTools } from './tools.ts'
@@ -36,6 +41,8 @@ export interface CollectorConfig {
   retryLimit: VolatileLike<number>
   maxBackfillDays: VolatileLike<number>
   archiveRetentionDays: VolatileLike<number>
+  execRetentionDays: VolatileLike<number>
+  dataSizeWarnBytes: VolatileLike<number>
   maxBodyBytes: VolatileLike<number>
   /** HTTP 代理；境外来源在境内必须靠它。 */
   proxyUrl?: VolatileLike<string>
@@ -44,7 +51,9 @@ export interface CollectorConfig {
   sources: VolatileLike<SourceConfig[]>
 }
 
-const retention = (min: number) => z.number().step(1).min(min).max(3650)
+// 归档保留天数（全局 + 按类别）：上下限取自 core/limits.ts，与 settingsOf 里的二次保护
+// 共用同一份常量；step(1) 只是表单步进粒度，不是边界，不要按边界去改。
+const retention = () => z.number().step(1).min(RETENTION_DAYS_MIN).max(RETENTION_DAYS_MAX)
 
 export const Config = z.object({
   enabled: z.boolean().default(false).volatile(),
@@ -53,19 +62,23 @@ export const Config = z.object({
   maxConcurrency: z.number().step(1).min(1).max(8).default(2).volatile(),
   retryLimit: z.number().step(1).min(0).max(5).default(2).volatile(),
   maxBackfillDays: z.number().step(1).min(1).max(365).default(7).volatile(),
-  archiveRetentionDays: retention(1).default(90).volatile(),
+  archiveRetentionDays: retention().default(90).volatile(),
+  // 执行记录保留天数：纯运维记录，删掉不影响事实；rejects 跟随对应 execs 一起清理。
+  execRetentionDays: retention().default(EXEC_RETENTION_DAYS_DEFAULT).volatile(),
+  // 数据目录磁盘告警阈值（字节）；默认 2 GiB，0 表示不告警。step 取 1 MiB 表单步进粒度。
+  dataSizeWarnBytes: z.number().step(1024 * 1024).min(DATA_SIZE_WARN_BYTES_MIN).max(DATA_SIZE_WARN_BYTES_MAX).default(DATA_SIZE_WARN_BYTES_DEFAULT).volatile(),
   // 单响应上限，防止异常/被投毒的来源把进程内存打满。默认 20 MiB。
-  maxBodyBytes: z.number().step(1024 * 1024).min(1024 * 1024).max(512 * 1024 * 1024).default(20 * 1024 * 1024).volatile(),
+  maxBodyBytes: z.number().step(1024 * 1024).min(MAX_BODY_BYTES_MIN).max(MAX_BODY_BYTES_MAX).default(20 * 1024 * 1024).volatile(),
   // 境外来源（Binance / OKX）在境内直连普遍超时，必须给一个出口。
   // 留空表示直连；只在配置里出现，不读环境变量里的 HTTP_PROXY —— 宿主进程的代理
   // 往往是内部 RPC 通道，拿去访问公网只会 502，反而把「不通」伪装成「通」。
   proxyUrl: z.string().description('代理地址，如 http://127.0.0.1:7890（HTTP）或 socks5://127.0.0.1:7891（SOCKS5）；留空直连').default('').volatile(),
   archiveRetentionByCategory: z.object({
-    market: retention(1),
-    news: retention(1),
-    macro: retention(1),
-    holdings: retention(1),
-    derivatives: retention(1),
+    market: retention(),
+    news: retention(),
+    macro: retention(),
+    holdings: retention(),
+    derivatives: retention(),
   }).default({}).volatile(),
   dataDir: z.string().description('数据目录；省略时用 $DSH_HOME/collector'),
   sources: z.array(z.object({
@@ -134,7 +147,32 @@ function makeSourceNormalizer(logger: Logger): (value: SourceConfig[]) => Source
   }
 }
 
-function settingsOf(config: CollectorConfig, normalize = normalizeSources): CollectorSettings {
+/**
+ * 归档保留天数的二次保护：schema 之外仍可能有「绕过 schema 直接构造 settings」的路径
+ * （旧配置、测试装配、其他插件直接调引擎），越界天数会让归档清理的 cutoff 算飞。
+ * 钳到 RETENTION 边界；告警按内容去重，整个生命周期只打一次 —— settingsOf 每个 tick
+ * 都会跑一遍，不能每 15 分钟刷同一行警告。默认值 90 不变，这里只兜越界值。
+ */
+function makeRetentionClamp(logger: Logger): (days: number) => number {
+  const seen = new Set<string>()
+  return (days: number): number => {
+    const finite = Number.isFinite(days) ? days : RETENTION_DAYS_MIN
+    if (finite >= RETENTION_DAYS_MIN && finite <= RETENTION_DAYS_MAX) return finite
+    const clamped = Math.min(RETENTION_DAYS_MAX, Math.max(RETENTION_DAYS_MIN, finite))
+    const warning = `[collector] archiveRetentionDays=${days} 超出允许范围 [${RETENTION_DAYS_MIN}, ${RETENTION_DAYS_MAX}]，已钳制为 ${clamped}`
+    if (!seen.has(warning)) {
+      seen.add(warning)
+      logger.warn(warning)
+    }
+    return clamped
+  }
+}
+
+export function settingsOf(
+  config: CollectorConfig,
+  normalize = normalizeSources,
+  clampRetention: (days: number) => number = (days) => days,
+): CollectorSettings {
   const byCategory = read<Partial<Record<Category, number>>>(config.archiveRetentionByCategory as VolatileLike<Partial<Record<Category, number>>>, {})
   return {
     enabled: read(config.enabled, false),
@@ -143,7 +181,9 @@ function settingsOf(config: CollectorConfig, normalize = normalizeSources): Coll
     maxConcurrency: read(config.maxConcurrency, 2),
     retryLimit: read(config.retryLimit, 2),
     maxBackfillDays: read(config.maxBackfillDays, 7),
-    archiveRetentionDays: read(config.archiveRetentionDays, 90),
+    archiveRetentionDays: clampRetention(read(config.archiveRetentionDays, 90)),
+    execRetentionDays: read(config.execRetentionDays, EXEC_RETENTION_DAYS_DEFAULT),
+    dataSizeWarnBytes: read(config.dataSizeWarnBytes, DATA_SIZE_WARN_BYTES_DEFAULT),
     maxBodyBytes: read(config.maxBodyBytes, 20 * 1024 * 1024),
     proxyUrl: (read<string>(config.proxyUrl as VolatileLike<string>, '') ?? '').trim() || undefined,
     archiveRetentionByCategory: byCategory && typeof byCategory === 'object' ? byCategory : {},
@@ -181,6 +221,7 @@ interface CredentialsLike {
 export function apply(ctx: Context, config: CollectorConfig): void {
   const logger = loggerOf(ctx)
   const normalizeSourcesWithLog = makeSourceNormalizer(logger)
+  const clampRetention = makeRetentionClamp(logger)
   const dataDir = resolveDataDir(config)
   const controller = new AbortController()
   let disposed = false
@@ -282,7 +323,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     : undefined
 
   const runtime = {
-    settings: () => settingsOf(config, normalizeSourcesWithLog),
+    settings: () => settingsOf(config, normalizeSourcesWithLog, clampRetention),
     dataDir,
     logger,
     resolveSecret,
@@ -378,7 +419,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   function startScheduler(engine: CollectorEngine): void {
     const scheduleNext = (): void => {
       if (disposed) return
-      const settings = settingsOf(config, normalizeSourcesWithLog)
+      const settings = settingsOf(config, normalizeSourcesWithLog, clampRetention)
       const minutes = settings.enabled && settings.intervalMinutes > 0 ? settings.intervalMinutes : 0
       const delayMs = (minutes > 0 ? minutes : 15) * 60_000
       timer = setTimeout(tick, delayMs)
@@ -386,7 +427,7 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     }
     const tick = async (): Promise<void> => {
       if (disposed) return
-      const settings = settingsOf(config, normalizeSourcesWithLog)
+      const settings = settingsOf(config, normalizeSourcesWithLog, clampRetention)
       if (!settings.enabled || settings.intervalMinutes <= 0) {
         scheduleNext()
         return

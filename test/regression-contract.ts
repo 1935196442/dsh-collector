@@ -198,4 +198,39 @@ void [_resultKeysCovered, _resultNoExtra, _factKeysCovered, _factNoExtra]
   ok('契约：queryContract.ts 是纯类型叶子模块，可安全被前端引用')
 }
 
+// ---- 4. 静态边界：core 不得引用 sources/registry ----------------------------
+
+{
+  // 防止「运行时兜底」被以后再加回去：core 只依赖 `sources/types` 的类型契约，
+  // 适配器工厂必须由装配层（index.ts 或测试）显式注入。core 里一旦出现对 registry
+  // 的静态 import 或动态兜底 import，打包就会把适配器实现重新拖进 core，耦合边界失效。
+  const coreDir = join(ROOT, 'src', 'core')
+
+  async function collectCore(dir: string): Promise<string[]> {
+    const out: string[] = []
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...await collectCore(full))
+      else if (entry.name.endsWith('.ts')) out.push(full)
+    }
+    return out
+  }
+
+  const offenders: string[] = []
+  for (const file of await collectCore(coreDir)) {
+    const text = await readFile(file, 'utf8')
+    for (const line of text.split('\n')) {
+      if (/sources\/registry/.test(line) && /^\s*import\b|import\s*\(/.test(line)) {
+        offenders.push(`${file.replace(ROOT, '')} → ${line.trim()}`)
+      }
+    }
+  }
+  assert.deepEqual(
+    offenders, [],
+    `core 出现对 sources/registry 的引用，适配器工厂必须由装配层注入：\n${offenders.join('\n')}`,
+  )
+
+  ok('架构：src/core 不静态（或动态兜底）引用 sources/registry')
+}
+
 console.log(`\n${passed} contract checks passed.`)

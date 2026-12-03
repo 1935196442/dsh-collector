@@ -20,15 +20,36 @@ import {
   type SourceStatus, type StatusAlert, type StatusReport,
 } from './report.ts'
 import { FileStore } from './store.ts'
+import {
+  DATA_SIZE_WARN_BYTES_DEFAULT, EXEC_RETENTION_DAYS_DEFAULT,
+} from './limits.ts'
 import type { SourceAdapter, SourceConfig } from '../sources/types.ts'
-// 只为「运行时没注入工厂」的兜底路径保留；正常装配由 index.ts 注入，core 与 sources 无静态耦合。
-import { createAdapter } from '../sources/registry.ts'
 import {
   CollectorError, ensureDir, errorMessage, newExecId, nowIso, removeTree,
 } from './util.ts'
 
 /** 连通性探测缓存时长：5 分钟。够短，坏掉能及时发现；够长，轮询不会把界面卡在超时上。 */
 const PROBE_TTL_MS = 5 * 60_000
+/** 存储统计缓存兜底时长：factVersion 没变就复用，超过 60 秒强制重扫一次。 */
+const STORAGE_CACHE_TTL_MS = 60_000
+
+/**
+ * 缓存的全目录用量快照（overThreshold 取决于阈值，不进缓存）。
+ *
+ * 只缓存「整棵数据目录 walk + 逐文件 stat」这一段；facts / revisions / 归档计数
+ * 每次新鲜取 —— 写入代数是按 FileStore 实例计数的，测试与既有代码里存在另一个
+ * FileStore 实例直接写库的路径，缓存事实计数会读到陈旧数字。
+ */
+interface CachedOverview {
+  totalBytes: number
+  execFiles: number
+  rejectFiles: number
+}
+
+/** 字节格式化成 GiB 文案，用于磁盘告警。 */
+function formatGiB(bytes: number): string {
+  return `${(bytes / (1024 ** 3)).toFixed(1)} GiB`
+}
 /** 归档原文预览上限：64 KiB。够看清结构与前若干条记录，又不至于把面板撑爆。 */
 const ARCHIVE_PREVIEW_BYTES = 64 * 1024
 
@@ -65,6 +86,10 @@ export interface CollectorSettings {
   retryLimit: number
   maxBackfillDays: number
   archiveRetentionDays: number
+  /** 执行记录保留天数；缺省 30 天。对应 rejects 跟随同一生命周期清理。 */
+  execRetentionDays?: number
+  /** 数据目录磁盘告警阈值（字节）；缺省 2 GiB，0 表示不告警。 */
+  dataSizeWarnBytes?: number
   /** 单个响应的最大字节数，防止异常来源把内存打满；缺省 20 MiB。 */
   maxBodyBytes: number
   /** HTTP 代理地址；境外来源（Binance/OKX）在境内只有靠它才能采到。 */
@@ -82,12 +107,16 @@ export interface EngineRuntime {
   resolveSecret(ref: string): Promise<string | undefined>
   describeSecret?(ref: string): Promise<CredentialStatus>
   /**
-   * 按配置构造来源适配器。
-   * 由装配层注入而不是在 core 里 import registry：core 只依赖 `sources/types` 的类型契约，
-   * 不依赖任何具体来源实现。加新来源不需要改 core，也就能拿假适配器单独测 core。
-   * 缺省时回落到内置 registry，仅为兼容既有测试装配。
+   * 按配置构造来源适配器。必填，必须由装配层（`src/index.ts` 或测试）显式注入。
+   *
+   * 之所以不允许在 core 内部回落内置 registry：
+   *   - core 只依赖 `sources/types` 的类型契约，不静态引用任何具体来源实现，
+   *     加新来源不需要改 core；
+   *   - 测试可以拿假适配器单独测 core，不会被真实来源实现污染；
+   *   - 类型层把工厂钉成必填，typecheck 就能保证装配层不会漏注入；
+   *   - 打包时 core 不再把适配器实现静态拖进来，耦合边界在编译期可见。
    */
-  createAdapter?(source: SourceConfig): SourceAdapter
+  createAdapter(source: SourceConfig): SourceAdapter
 
   /**
    * 切换单个来源的启用状态，返回写入后**重新归一化**的完整来源列表。
@@ -120,6 +149,8 @@ export class CollectorEngine {
   private inFlight: Promise<ExecutionRecord> | undefined
   /** 连通性探测缓存：状态页每 20 秒轮询，不能每次都打网络。 */
   private readonly probeCache = new Map<string, ConnectivityProbe>()
+  /** 全目录用量缓存：以写入代数为失效键 + 60 秒时间兜底。 */
+  private storageCache: { epoch: number; at: number; snapshot: CachedOverview } | undefined
 
   private constructor(
     private readonly runtime: EngineRuntime,
@@ -147,11 +178,9 @@ export class CollectorEngine {
     return this.inFlight !== undefined
   }
 
-  /** 适配器工厂：装配层注入优先，缺省回落到内置 registry。 */
+  /** 适配器工厂由装配层注入（必填，见 EngineRuntime.createAdapter 的注释）。 */
   private adapterFor(source: SourceConfig): SourceAdapter {
-    return this.runtime.createAdapter
-      ? this.runtime.createAdapter(source)
-      : createAdapter(source)
+    return this.runtime.createAdapter(source)
   }
 
   // ---- 采集 ---------------------------------------------------------------
@@ -201,6 +230,8 @@ export class CollectorEngine {
     this.finalize(exec, failed)
     await this.store.saveExecution(exec)
     await this.pruneArchives(settings)
+    // 必须排在归档清理之后：rejects 去留、revision 行能否裁，都依赖对应归档是否还在。
+    await this.pruneExecutionsAndRevisions(settings)
 
     this.runtime.logger.info('[collector] %s 完成：%s，写入 %d，拒绝 %d', exec.execId, exec.status, exec.counts.written, exec.counts.rejected)
     return exec
@@ -487,6 +518,35 @@ export class CollectorEngine {
     }
   }
 
+  /**
+   * 归档清理之后再清理执行记录/拒绝记录与修订流水。
+   *
+   * 两类清理失败都只 warn 不中断：清理是运维兜底，不能因为文件被占用就让本轮采集报错。
+   */
+  private async pruneExecutionsAndRevisions(settings: CollectorSettings): Promise<void> {
+    const onWarn = (message: string): void => {
+      this.runtime.logger.warn('[collector] %s', message)
+    }
+    try {
+      const retention = settings.execRetentionDays ?? EXEC_RETENTION_DAYS_DEFAULT
+      const removed = await this.store.pruneExecutions(retention, new Date(), onWarn)
+      if (removed.execs > 0 || removed.rejects > 0) {
+        this.runtime.logger.info(
+          '[collector] 执行记录保留期清理：删除 %d 条执行记录、%d 条拒绝记录',
+          removed.execs, removed.rejects,
+        )
+      }
+    } catch (error) {
+      this.runtime.logger.warn('[collector] 执行记录清理失败：%s', errorMessage(error))
+    }
+    try {
+      const pruned = await this.store.pruneRevisions(onWarn)
+      if (pruned > 0) this.runtime.logger.info('[collector] 修订流水裁剪：移除 %d 条过期修订行', pruned)
+    } catch (error) {
+      this.runtime.logger.warn('[collector] 修订流水裁剪失败：%s', errorMessage(error))
+    }
+  }
+
   // ---- 归档与执行记录（给界面用） -------------------------------------------
 
   /** 当前配置下的全部来源（只读快照），供诊断与状态页使用。 */
@@ -687,7 +747,8 @@ export class CollectorEngine {
     }
 
     const executions = await this.store.listExecutions(10)
-    const archiveUsage = await this.store.archiveUsage()
+    const threshold = settings.dataSizeWarnBytes ?? DATA_SIZE_WARN_BYTES_DEFAULT
+    const storage = await this.storageSnapshot(threshold)
     // 连续失败 3 次即告警：页面高亮、collector_status 与外部插件都能读到同一份判断。
     const alerts: StatusAlert[] = sources
       .filter(source => source.enabled && source.consecutiveFailures >= 3)
@@ -697,6 +758,15 @@ export class CollectorEngine {
         consecutiveFailures: source.consecutiveFailures,
         lastError: source.lastError,
       }))
+    if (storage.overThreshold) {
+      alerts.push({
+        sourceId: '__storage__',
+        label: '数据目录',
+        consecutiveFailures: 0,
+        kind: 'storage',
+        message: `数据目录已占用 ${formatGiB(storage.totalBytes)}（阈值 ${formatGiB(threshold)}），请清理归档或调整保留期`,
+      })
+    }
     return {
       generatedAt: nowIso(),
       contractVersion: CONTRACT_VERSION,
@@ -712,13 +782,44 @@ export class CollectorEngine {
         startedAt: item.startedAt,
         finishedAt: item.finishedAt,
       })),
-      storage: {
-        archiveFiles: archiveUsage.files,
-        archiveBytes: archiveUsage.bytes,
-        facts: await this.store.factCount(),
-        revisions: await this.store.revisionCount(),
-      },
+      storage,
     }
+  }
+
+  /**
+   * 存储统计快照（全目录用量带缓存）。
+   *
+   * 状态页每 20 秒轮询一次；整棵数据目录逐文件 stat 最贵，以 `factVersion`
+   * （写入代数）为失效键，代数没变就复用上次结果，另有 60 秒时间兜底。
+   * facts / revisions / 归档计数保持每次新鲜取（与改造前一致），不进缓存。
+   */
+  private async storageSnapshot(threshold: number): Promise<StatusReport['storage']> {
+    const now = Date.now()
+    const epoch = this.store.factVersion
+    const cached = this.storageCache
+    let overview: CachedOverview
+    if (cached && cached.epoch === epoch && now - cached.at < STORAGE_CACHE_TTL_MS) {
+      overview = cached.snapshot
+    } else {
+      overview = await this.store.storageOverview()
+      this.storageCache = { epoch, at: now, snapshot: overview }
+    }
+    const archiveUsage = await this.store.archiveUsage()
+    return {
+      archiveFiles: archiveUsage.files,
+      archiveBytes: archiveUsage.bytes,
+      facts: await this.store.factCount(),
+      revisions: await this.store.revisionCount(),
+      totalBytes: overview.totalBytes,
+      execFiles: overview.execFiles,
+      rejectFiles: overview.rejectFiles,
+      overThreshold: this.overThreshold(overview.totalBytes, threshold),
+    }
+  }
+
+  /** 阈值 0 表示不告警；其余情况 totalBytes 超过阈值即超阈值。 */
+  private overThreshold(totalBytes: number, threshold: number): boolean {
+    return threshold > 0 && totalBytes > threshold
   }
 
   // ---- 自检 ---------------------------------------------------------------

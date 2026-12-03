@@ -93,6 +93,23 @@ export class ArchiveRepo {
     return hasMeta && hasBody
   }
 
+  /**
+   * 归档是否还活着：以 meta 文件是否存在为准。
+   *
+   * 不查 archives/index.ndjson —— 索引只是尽力而为的缓存，可能残留已删条目、也可能
+   * 缺尚未入索引的条目；meta 落盘才是归档完整保存的事实依据（见 save() 的注释）。
+   * 非法 id（路径穿越段）按「不存在」处理，不向外抛。
+   */
+  async alive(archiveId: string): Promise<boolean> {
+    let metaPath: string
+    try {
+      metaPath = this.paths(archiveId).meta
+    } catch {
+      return false
+    }
+    return await pathExists(metaPath)
+  }
+
   async read(archiveId: string): Promise<{ meta: ArchiveMeta; body: Buffer }> {
     const paths = this.paths(archiveId)
     const meta = await readJson<ArchiveMeta>(paths.meta)

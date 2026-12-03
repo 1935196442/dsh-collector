@@ -37,7 +37,7 @@
 - 不做业务解释、不调用任何 LLM、不做交易决策、不出买卖信号。
 - 不做多用户与云同步；单机自用。
 - 不在工具参数里接受任意 URL，来源与地址只能来自插件配置。
-- 不换存储引擎、不引入 SQLite、不建索引文件。
+- 存储边界：不引入 SQLite 或其他外部数据库；查询用的索引只是 `facts/index.ndjson` 这一个可重建的追加式文件，不是独立存储引擎。
 
 ## 安装
 
@@ -152,6 +152,7 @@ const report = await collector.status()
   archives/<source>/<YYYY-MM-DD>/<sha256>.json.gz  # 原始响应（内容寻址）
   archives/<source>/<YYYY-MM-DD>/<sha256>.meta.json
   facts/<category>/<shard>/<keyHash16>-r<N>.json    # 事实，只增不改
+  facts/index.ndjson                                # 事实级索引（可重建的追加式缓存）
   keys/<category>/<shard>/<keyHash>/current.json    # 当前修订指针
   keys/<category>/<shard>/<keyHash>/revisions.ndjson
   execs/<YYYY-MM>/<execId>.json                     # 执行记录
@@ -166,7 +167,8 @@ const report = await collector.status()
 - 唯一约束不靠数据库：`factId = keyHash-rN`，同键写入在文件锁内串行，`current.json` 原子重命名，事实文件只新增。
 - 指纹包含字段、质量状态、观测时间、统计期与单位；指纹相同即视为同一条事实。
 - 归档写入先于解析；归档目录不可写时来源直接失败，不会出现“有事实、无原始响应”。
-- 查询不做索引：一遍遍历 `facts/`，按 `keyHash` 只留最大 revision，再按时间窗/类别/来源/标的过滤。2400 个修订文件时 P50 ≈ 0.39 s。
+- 查询优先走事实索引（`facts/index.ndjson`）：一次流式读索引即可按时间窗/类别/来源/标的过滤，同一 `keyHash` 只留最大 revision。索引被判定落后（覆盖的自然键数少于磁盘上的自然键数）或损坏时，自动回退遍历 `facts/` 并顺手重建；回退路径的耗时与数据量线性相关。
+- 索引是否落后按**自然键数**比较，不按事实文件数：同一自然键的多个修订各占一个文件，若拿索引覆盖的键数去比事实文件数，只要发生过一次修订，有效索引就会被误判成 stale，每次查询都退化成扫全库 + 重建。
 - 限流按站点记账：采 Binance 不会被迫等东财的上一次请求；来源级 `minIntervalMs` 与 `fetchText` 的超时、重试、退避配合。
 - 日志、归档元数据里的 URL 查询参数与 Authorization 头统一脱敏；配置页只显示 `credentialRef` 名称。
 - Host 构建把 schemastery 等纯 JS 依赖打进 `lib/index.js`，第三方插件不依赖 profile 里能否解析到 `@deepseek-ai/*`；客户端只外置 `react`。
@@ -176,7 +178,7 @@ const report = await collector.status()
 ```powershell
 npm run build      # esbuild 产出 lib/index.js 与 lib/client.js
 npm run typecheck  # tsc 检查 Host 半侧
-npm test           # 构建 + 5 个离线测试（smoke / adapters / query / acceptance / ui-render）
+npm test           # 构建 + 18 个离线测试（smoke / adapters / query / export / acceptance / 各 regression-* / ui-render；完整清单见 package.json 的 test 脚本）
 npm run soak       # 压缩时长稳定性压测（替代 24h 长跑，输出里明确标注）
 npm run live       # 真实接口实采（需要网络），逐源打印结果并落 tmp/live-check/report-*.json
 ```

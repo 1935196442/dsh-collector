@@ -25,6 +25,7 @@ import { emptyShapeOf, SUSPICIOUS_EMPTY_BODY_BYTES } from '../src/core/report.ts
 import { CollectorEngine, type CollectorSettings } from '../src/core/collector.ts'
 import type { SourceConfig } from '../src/sources/types.ts'
 import { DEFAULT_SOURCES } from '../src/sources/templates.ts'
+import { createAdapter } from '../src/sources/registry.ts'
 
 let passed = 0
 function ok(name: string): void {
@@ -51,7 +52,7 @@ function settingsOf(sources: SourceConfig[], extra: Partial<CollectorSettings> =
 
 async function engineWith(settings: CollectorSettings): Promise<CollectorEngine> {
   const dataDir = await mkdtemp(join(tmpdir(), 'trust-'))
-  return await CollectorEngine.create({ settings: () => settings, dataDir, logger: quiet, resolveSecret: async () => undefined })
+  return await CollectorEngine.create({ settings: () => settings, dataDir, logger: quiet, resolveSecret: async () => undefined, createAdapter })
 }
 
 // ---- 1. 零结果的三种情况分清 -----------------------------------------------

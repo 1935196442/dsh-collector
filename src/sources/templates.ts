@@ -79,7 +79,8 @@ export const DEFAULT_SOURCES: SourceConfig[] = [
     kind: 'em-macro',
     category: 'macro',
     enabled: false,
-    expectedIntervalMinutes: 43200,
+    // 月度指标不按分钟节奏判缺口：归一化边界上限是 1440 分钟（一天），月度节奏表达不出来，
+    // 故留空（缺省即不判缺口），避免把正常的月度间隔误报成缺口。
     reportName: 'RPT_ECONOMY_CPI',
     minIntervalMs: 1500,
     rules: [

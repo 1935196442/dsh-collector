@@ -108,7 +108,6 @@
             kind: em-macro
             category: macro
             enabled: false
-            expectedIntervalMinutes: 43200
             reportName: RPT_ECONOMY_CPI
             minIntervalMs: 1500
             rules:

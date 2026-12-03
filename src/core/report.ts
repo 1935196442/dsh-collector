@@ -74,6 +74,14 @@ export interface StatusAlert {
   label: string
   consecutiveFailures: number
   lastError?: { code: string; message: string; at: string }
+  /**
+   * 告警种类。不传 / 'source' 即「来源连续失败」，既有语义不变；
+   * 'storage' 为磁盘用量告警，不绑定来源，说明文案走 `message`。
+   * 刻意做成可选字段：旧的读取方只认来源告警字段，不会因多出一类告警而崩。
+   */
+  kind?: 'source' | 'storage'
+  /** 非来源告警（如磁盘超阈值）的完整说明；来源告警沿用 lastError.message。 */
+  message?: string
 }
 
 export interface StatusReport {
@@ -86,7 +94,20 @@ export interface StatusReport {
   /** 连续失败达阈值的来源，供页面高亮与外部插件告警。 */
   alerts: StatusAlert[]
   recentExecutions: { execId: string; trigger: string; status: string; startedAt: string; finishedAt?: string }[]
-  storage: { archiveFiles: number; archiveBytes: number; facts: number; revisions: number }
+  storage: {
+    archiveFiles: number
+    archiveBytes: number
+    facts: number
+    revisions: number
+    /** 整个数据目录的字节数（不含 locks/）。 */
+    totalBytes: number
+    /** 执行记录文件数（execs/**.json）。 */
+    execFiles: number
+    /** 拒绝记录文件数（rejects/*.ndjson）。 */
+    rejectFiles: number
+    /** totalBytes 是否超过 dataSizeWarnBytes 阈值。 */
+    overThreshold: boolean
+  }
 }
 
 export interface SelfcheckCheck {

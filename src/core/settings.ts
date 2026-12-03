@@ -13,6 +13,11 @@
 
 import { CATEGORIES, type Category } from './contract.ts'
 import {
+  EXPECTED_INTERVAL_MINUTES_MAX, EXPECTED_INTERVAL_MINUTES_MIN,
+  MAX_BODY_BYTES_MAX, MAX_BODY_BYTES_MIN,
+  MIN_INTERVAL_MS_MAX, MIN_INTERVAL_MS_MIN,
+} from './limits.ts'
+import {
   isSourceKind, KIND_SPECIFIC_FIELDS, SOURCE_KINDS,
   type SourceCommon, type SourceConfig, type SourceKind,
 } from '../sources/types.ts'
@@ -36,6 +41,32 @@ function asString(value: unknown): string | undefined {
 function asNumber(value: unknown): number | undefined {
   const n = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(n) ? n : undefined
+}
+
+/**
+ * 把一个宽松数值收进 [min, max]：只认有限数（判据与 asNumber 一致）；落在区间内原样
+ * 返回；越界钳到边界并附一条告警。
+ *
+ * 为什么越界是钳制而不是丢弃：这些都是可调参数，整条来源丢掉等于配置白写；钳到边界
+ * 既能挡住 0 / 负数引发的除零、不限流、响应全量截断，又保留来源本身。钳制不静默——
+ * 用户必须知道原配置没生效，所以告警随结果一起返回，最终由 normalizeSource 汇总。
+ * 没配（undefined / 非有限数）时返回 undefined，不塞默认值、也不告警。
+ */
+function normalizeRange(
+  value: unknown,
+  field: string,
+  sourceId: string,
+  min: number,
+  max: number,
+): { value: number | undefined; warning?: string } {
+  const n = asNumber(value)
+  if (n === undefined) return { value: undefined }
+  if (n >= min && n <= max) return { value: n }
+  const clamped = Math.min(max, Math.max(min, n))
+  return {
+    value: clamped,
+    warning: `来源 ${sourceId}：${field} 超出允许范围 [${min}, ${max}]，已钳制为 ${clamped}`,
+  }
 }
 
 /** 规则种类：与 `QualityRule.kind` 保持同步。 */
@@ -156,6 +187,7 @@ function normalizeCommon(raw: Record<string, unknown>): { common?: SourceCommon;
   const category = asString(raw.category)
   if (!id || !label) return { warnings: [] }
   const rules = normalizeRules(raw.rules, id)
+  const warnings: string[] = [...rules.warnings]
   const common: SourceCommon = {
     id,
     label,
@@ -165,15 +197,34 @@ function normalizeCommon(raw: Record<string, unknown>): { common?: SourceCommon;
     enabled: raw.enabled === true,
     rules: rules.rules,
   }
-  const expected = asNumber(raw.expectedIntervalMinutes)
-  if (expected !== undefined) common.expectedIntervalMinutes = expected
+  // 三个数值字段都走区间钳制；没配就保持 undefined（不塞默认值、不告警），越界才钳制并告警。
+  const expected = normalizeRange(
+    raw.expectedIntervalMinutes, 'expectedIntervalMinutes', id,
+    EXPECTED_INTERVAL_MINUTES_MIN, EXPECTED_INTERVAL_MINUTES_MAX,
+  )
+  if (expected.value !== undefined) {
+    common.expectedIntervalMinutes = expected.value
+    if (expected.warning) warnings.push(expected.warning)
+  }
   const credentialRef = asString(raw.credentialRef)
   if (credentialRef !== undefined) common.credentialRef = credentialRef
-  const minIntervalMs = asNumber(raw.minIntervalMs)
-  if (minIntervalMs !== undefined) common.minIntervalMs = minIntervalMs
-  const maxBodyBytes = asNumber(raw.maxBodyBytes)
-  if (maxBodyBytes !== undefined) common.maxBodyBytes = maxBodyBytes
-  return { common, warnings: rules.warnings }
+  const minIntervalMs = normalizeRange(
+    raw.minIntervalMs, 'minIntervalMs', id,
+    MIN_INTERVAL_MS_MIN, MIN_INTERVAL_MS_MAX,
+  )
+  if (minIntervalMs.value !== undefined) {
+    common.minIntervalMs = minIntervalMs.value
+    if (minIntervalMs.warning) warnings.push(minIntervalMs.warning)
+  }
+  const maxBodyBytes = normalizeRange(
+    raw.maxBodyBytes, 'maxBodyBytes', id,
+    MAX_BODY_BYTES_MIN, MAX_BODY_BYTES_MAX,
+  )
+  if (maxBodyBytes.value !== undefined) {
+    common.maxBodyBytes = maxBodyBytes.value
+    if (maxBodyBytes.warning) warnings.push(maxBodyBytes.warning)
+  }
+  return { common, warnings }
 }
 
 /**

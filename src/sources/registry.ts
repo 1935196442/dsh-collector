@@ -20,6 +20,7 @@ import { createEastmoneyAdapter } from './eastmoney.ts'
 import { createHttpJsonAdapter } from './httpJson.ts'
 import { createOkxAdapter } from './okx.ts'
 import type { SourceAdapter, SourceConfig } from './types.ts'
+import { CollectorError } from '../core/util.ts'
 
 export function createAdapter(source: SourceConfig): SourceAdapter {
   switch (source.kind) {
@@ -39,6 +40,9 @@ export function createAdapter(source: SourceConfig): SourceAdapter {
       return createEmMacroAdapter(source)
     default:
       // 穷尽性检查：新增 kind 却忘了写 case 时，这一行会编译失败。
-      throw new Error(`未知来源类型：${String((source satisfies never as SourceConfig).kind)}`)
+      throw new CollectorError(
+        'COLLECTOR_UNKNOWN_KIND',
+        `未知来源类型：${String((source satisfies never as SourceConfig).kind)}`,
+      )
   }
 }
