@@ -119,7 +119,27 @@ assert.equal(crossCategory.singleSource, 2, '两个类别各自只有一个来�
 assert.equal(crossCategory.divergentCount, 0)
 ok('跨类别不串源：market 与 holdings 分开对账')
 
-// 10. 工具层：注册到 registerCollectorTools，symbol 必填；只读（假引擎只有 query，没有 collect）
+// 10. 跨标的不串源：同一类别、同一统计期内不同标的不得互相当成「两个来源」
+//     工具层按 symbol 查询，所以以前暴露不出来；数据浏览页允许不筛标的，
+//     一旦分桶键漏掉 symbol，BTC 与 ETH 的同周期收盘价就会被算成一个天大的分歧。
+const crossSymbol = reconcileFacts([
+  { ...fact('binance', 'P1', 100), symbol: 'BTCUSDT' },
+  { ...fact('okx', 'P1', 30000), symbol: 'ETHUSDT' },
+], { symbol: '' })
+assert.equal(crossSymbol.compared, 0, '不同标的不得互相比对')
+assert.equal(crossSymbol.singleSource, 2, '两个标的各自只有一个来源，应各自计入 singleSource')
+assert.equal(crossSymbol.divergentCount, 0)
+ok('跨标的不串源：BTC 与 ETH 分开对账')
+
+// 11. 分组要带标的：界面靠它标出「哪一条分歧」
+const withSymbol = reconcileFacts(
+  [fact('binance', 'P1', 100), fact('okx', 'P1', 102)],
+  { symbol: 'BTCUSDT' },
+)
+assert.equal(withSymbol.groups[0].symbol, 'BTCUSDT', '分组必须带回标的，否则界面无法定位分歧')
+ok('分组带回标的')
+
+// 12. 工具层：注册到 registerCollectorTools，symbol 必填；只读（假引擎只有 query，没有 collect）
 {
   const { registerCollectorTools } = await import('../src/tools.ts')
   const tools = new Map<string, { name: string; execute(args: Record<string, unknown>, context: { signal: AbortSignal }): Promise<unknown> }>()

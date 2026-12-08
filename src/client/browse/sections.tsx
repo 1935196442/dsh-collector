@@ -101,6 +101,60 @@ export function SeriesCard(props: { t: Translate; group: SeriesGroup }) {
   )
 }
 
+export interface DivergenceRow {
+  key: string
+  /** 标的；界面用它区分不同 symbol 的同周期分歧。 */
+  label: string
+  category: string
+  period: string
+  spreadPct: number
+  observations: { sourceId: string; value: number }[]
+}
+
+export function DivergenceCard(props: {
+  t: Translate
+  rows: DivergenceRow[]
+  compared: number
+  divergentCount: number
+  thresholdPct: number
+}) {
+  const { t, rows, compared, divergentCount, thresholdPct } = props
+  // 只有一个来源时 compared=0，说明本次结果里根本没有可对账的多源数据，不占版面。
+  if (compared === 0) return null
+  return (
+    <section className="browse-card browse-reconcile">
+      <div className="browse-card-head">
+        <h2>{t('browse.reconcile.title')}</h2>
+        <span className={divergentCount > 0 ? 'browse-reconcile-bad' : 'browse-reconcile-ok'}>
+          {divergentCount > 0
+            ? t('browse.reconcile.divergent', { n: divergentCount, c: compared, p: thresholdPct })
+            : t('browse.reconcile.ok', { c: compared, p: thresholdPct })}
+        </span>
+      </div>
+      {rows.length > 0 && (
+        <div className="browse-reconcile-rows">
+          {rows.map(row => (
+            <div className="browse-reconcile-row browse-reconcile-row-bad" key={row.key}>
+              <span className="dcx-mono browse-reconcile-period" title={`${row.category} · ${row.period}`}>
+                {row.label ? `${row.label} · ` : ''}{row.period}
+              </span>
+              <span className="browse-reconcile-values">
+                {row.observations.map(observation => (
+                  <span className="browse-reconcile-source" key={observation.sourceId}>
+                    <em>{observation.sourceId}</em>
+                    <b className="dcx-mono">{fmtNumber(observation.value)}</b>
+                  </span>
+                ))}
+              </span>
+              <span className="dcx-mono browse-reconcile-spread">{row.spreadPct.toFixed(2)}%</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
 export interface NewsRow {
   id: string
   title: string

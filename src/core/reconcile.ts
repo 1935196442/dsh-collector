@@ -7,7 +7,9 @@
  *
  * 边界：
  * - 只比对数值字段（默认 close），字符串/缺失值跳过；
- * - 按「类别 + 统计期」分组：同一标的可同时属于 market 与 holdings，语义不同不可混比；
+ * - 按「标的 + 类别 + 统计期」分组：同一标的可同时属于 market 与 holdings，语义不同不可混比；
+ *   标的也必须进键，否则不筛标的的调用方（数据浏览页）会把 BTC 与 ETH 的同周期价格
+ *   当成两个来源的分歧；
  * - 每个分组内必须至少两个不同来源才构成对账，单来源不计入分歧；
  * - 同一来源同一期出现多个 revision 时取最新 revision（查询层已保证最新，这里再兜一层）；
  * - 偏差率 = (max - min) / |min| * 100，min 为 0 时改以 1 为分母避免除零。
@@ -25,6 +27,8 @@ export interface ReconcileObservation {
 }
 
 export interface ReconcileGroup {
+  /** 标的；界面靠它标出「哪一条分歧」。无标的的事实（如宏观指标）为空串。 */
+  symbol: string
   /** 类别；同一标的可能同时存在于 market 与 holdings，必须分开对账。 */
   category: Category
   /** 统计期；没有 period 时退化为 observedAt。 */
@@ -72,9 +76,11 @@ export function reconcileFacts(
   const thresholdPct = Number.isFinite(options.thresholdPct)
     ? Math.max(0, options.thresholdPct as number)
     : 1
-  // 分组键带 category：同一 symbol 可以同时属于 market 与 holdings，
-  // 它们语义不同，不能因为 symbol+period 相同就被当成「两个来源」比对。
-  const buckets = new Map<string, { category: Category; period: string; bySource: Map<string, ReconcileObservation> }>()
+  // 分组键带 category 与 symbol：同一 symbol 可以同时属于 market 与 holdings，
+  // 它们语义不同，不能因为 symbol+period 相同就被当成「两个来源」比对；
+  // 反过来，不筛标的的调用方会同时拿到多个 symbol，键里不带 symbol 就会把
+  // BTC 与 ETH 的同周期数值算成一个巨大的假分歧。
+  const buckets = new Map<string, { symbol: string; category: Category; period: string; bySource: Map<string, ReconcileObservation> }>()
   let factsAnalyzed = 0
 
   for (const fact of facts) {
@@ -83,10 +89,11 @@ export function reconcileFacts(
     const value = numericOf(fact.fields[field])
     if (value === undefined) continue
     factsAnalyzed += 1
-    const bucketKey = `${fact.category}\u0000${period}`
+    const symbol = fact.symbol ?? ''
+    const bucketKey = `${symbol}\u0000${fact.category}\u0000${period}`
     let bucket = buckets.get(bucketKey)
     if (!bucket) {
-      bucket = { category: fact.category, period, bySource: new Map() }
+      bucket = { symbol, category: fact.category, period, bySource: new Map() }
       buckets.set(bucketKey, bucket)
     }
     const observation: ReconcileObservation = {
@@ -113,6 +120,7 @@ export function reconcileFacts(
     const max = Math.max(...values)
     const spreadPct = round4(((max - min) / (Math.abs(min) || 1)) * 100)
     groups.push({
+      symbol: bucket.symbol,
       category: bucket.category,
       period: bucket.period,
       observations: observations.sort((a, b) => a.sourceId.localeCompare(b.sourceId)),
@@ -120,7 +128,10 @@ export function reconcileFacts(
       divergent: spreadPct > thresholdPct,
     })
   }
-  groups.sort((a, b) => a.period.localeCompare(b.period) || a.category.localeCompare(b.category))
+  groups.sort((a, b) =>
+    a.symbol.localeCompare(b.symbol)
+    || a.period.localeCompare(b.period)
+    || a.category.localeCompare(b.category))
 
   return {
     symbol: options.symbol,

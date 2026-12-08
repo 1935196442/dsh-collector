@@ -15,9 +15,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CANDLE_DOWN_COLOR, CANDLE_UP_COLOR, factTime, ohlcOf, seriesValue, type Candle, type FactLike, type SeriesGroup } from './browse/model.ts'
 import { CandleChart } from './browse/charts.tsx'
 import {
-  FilterBar, FactTable, NewsTimeline, PAGE_SIZE, SeriesCard,
-  type BrowseFilters, type NewsRow, type TableRow,
+  FilterBar, FactTable, NewsTimeline, PAGE_SIZE, SeriesCard, DivergenceCard,
+  type BrowseFilters, type DivergenceRow, type NewsRow, type TableRow,
 } from './browse/sections.tsx'
+import { reconcileFacts } from '../core/reconcile.ts'
 import { getTranslate, type Translate } from './locales.ts'
 
 // 绘图纯函数统一从 browse/model.ts 再导出，既有引用路径保持不变。
