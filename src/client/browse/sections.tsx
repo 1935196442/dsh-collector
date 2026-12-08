@@ -121,6 +121,9 @@ export function DivergenceCard(props: {
   const { t, rows, compared, divergentCount, thresholdPct } = props
   // 只有一个来源时 compared=0，说明本次结果里根本没有可对账的多源数据，不占版面。
   if (compared === 0) return null
+  // rows 只带前 N 条（满屏风险），头部计数仍是全量 —— 差额必须自己说出来，
+  // 否则用户会以为「一共就这几条分歧」。
+  const hidden = divergentCount - rows.length
   return (
     <section className="browse-card browse-reconcile">
       <div className="browse-card-head">
@@ -149,6 +152,7 @@ export function DivergenceCard(props: {
               <span className="dcx-mono browse-reconcile-spread">{row.spreadPct.toFixed(2)}%</span>
             </div>
           ))}
+          {hidden > 0 && <p className="dcx-muted">{t('browse.reconcile.more', { n: hidden })}</p>}
         </div>
       )}
     </section>

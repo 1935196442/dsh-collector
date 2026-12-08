@@ -18,7 +18,8 @@ import {
   FilterBar, FactTable, NewsTimeline, PAGE_SIZE, SeriesCard, DivergenceCard,
   type BrowseFilters, type DivergenceRow, type NewsRow, type TableRow,
 } from './browse/sections.tsx'
-import { reconcileFacts } from '../core/reconcile.ts'
+// 只引类型：对账计算在宿主侧（/collector reconcile），client 不能 import core 的运行时值。
+import type { ReconcileReport } from '../core/reconcile.ts'
 import { getTranslate, type Translate } from './locales.ts'
 
 // 绘图纯函数统一从 browse/model.ts 再导出，既有引用路径保持不变。
@@ -89,6 +90,8 @@ export function DataBrowse(props: DataBrowseProps) {
     limit: 100,
   }))
   const [result, setResult] = useState<QueryResult | null>(null)
+  /** 跨源对账结果：由宿主侧 `/collector reconcile` 算好回传（client 不引 core 运行时值）。 */
+  const [reconcile, setReconcile] = useState<ReconcileReport | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [page, setPage] = useState(0)
@@ -129,6 +132,7 @@ export function DataBrowse(props: DataBrowseProps) {
     const seq = ++querySeq.current
     setLoading(true)
     setError(null)
+    setReconcile(null)
 
     const to = new Date()
     const from = new Date(to.getTime() - filters.days * 86_400_000)
@@ -154,6 +158,18 @@ export function DataBrowse(props: DataBrowseProps) {
       setResult(res.value ?? null)
       setPage(0)
       setExpanded({})
+      // 跨源对账：与主查询共用同一套筛选条件（服务端复用 queryInput 解析），
+      // 但走独立路由 —— `QueryResult` 有「不得多带键」的契约守卫，不能塞进返回值。
+      // 只有一个来源时不可能有跨源分歧，直接跳过这次查询。
+      if ((res.value?.quality.sources.length ?? 0) > 1) {
+        void rpc.call<ReconcileReport>('/collector', 'reconcile', payload).then(report => {
+          if (!alive.current || seq !== querySeq.current) return
+          setReconcile(report?.ok === true ? report.value ?? null : null)
+        }).catch(() => {
+          // 对账是增强信息：失败就不显示这张卡，不影响主查询结果。
+          if (alive.current && seq === querySeq.current) setReconcile(null)
+        })
+      }
     } catch (cause) {
       if (!alive.current || seq !== querySeq.current) return
       setError(`${t('browse.error')}：${(cause as Error).message}`)
@@ -232,6 +248,28 @@ export function DataBrowse(props: DataBrowseProps) {
     }
     return [...map.values()]
   }, [facts])
+
+  /**
+   * 分歧行：只把「超过阈值」的组摊到界面上。
+   * 一致的分组不占版面 —— 用户要看的是「哪几条对不上」，而不是把对得上的也念一遍。
+   *
+   * 上限 8 行：一条查询最多 1000 条事实，若全表分歧，卡片会撑满整屏。
+   * 被截掉的行数由 summarise 的 divergentCount 如实告知，不会静默丢失。
+   */
+  const divergenceRows: DivergenceRow[] = useMemo(() => {
+    if (!reconcile) return []
+    return reconcile.groups
+      .filter(group => group.divergent)
+      .slice(0, 8)
+      .map(group => ({
+        key: `${group.symbol}\u0000${group.category}\u0000${group.period}`,
+        label: group.symbol || group.category,
+        category: group.category,
+        period: group.period,
+        spreadPct: group.spreadPct,
+        observations: group.observations.map(item => ({ sourceId: item.sourceId, value: item.value })),
+      }))
+  }, [reconcile])
 
   const news: NewsRow[] = useMemo(() => {
     const rows = facts.filter(fact => fact.category === 'news' || typeof fact.fields.title === 'string')
@@ -330,6 +368,16 @@ export function DataBrowse(props: DataBrowseProps) {
             )}
           </div>
 
+          {reconcile && (
+            <DivergenceCard
+              t={t}
+              rows={divergenceRows}
+              compared={reconcile.compared}
+              divergentCount={reconcile.divergentCount}
+              thresholdPct={reconcile.thresholdPct}
+            />
+          )}
+
           {candleSeries.map((series, index) => (
             <section className="browse-card" key={series.key}>
               <div className="browse-card-head">
@@ -413,6 +461,15 @@ export const BROWSE_CSS = `
 .browse-field-item { display: inline-flex; gap: 6px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opacity: .8; }
 .browse-field-item code { opacity: .55; }
 .browse-pager { display: flex; align-items: center; gap: 12px; justify-content: flex-end; padding-top: 6px; }
+.browse-reconcile-rows { display: flex; flex-direction: column; gap: 6px; }
+.browse-reconcile-row { display: grid; grid-template-columns: 1fr 2fr auto; gap: 10px; align-items: center; padding: 6px 8px; border-radius: 8px; background: rgba(224,91,91,.07); }
+.browse-reconcile-period { font-size: 12px; opacity: .8; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browse-reconcile-values { display: flex; gap: 12px; flex-wrap: wrap; }
+.browse-reconcile-source { display: inline-flex; align-items: baseline; gap: 4px; font-size: 12px; }
+.browse-reconcile-source em { font-style: normal; opacity: .6; }
+.browse-reconcile-spread { font-size: 12px; color: var(--dcx-bad, #e05b5b); text-align: right; }
+.browse-reconcile-bad { font-size: 12px; color: var(--dcx-bad, #e05b5b); }
+.browse-reconcile-ok { font-size: 12px; color: var(--dcx-ok, #2fa36b); }
 @media (max-width: 980px) {
   .browse-row { grid-template-columns: 90px 120px 100px 90px; }
   .browse-row .browse-cell:nth-child(5), .browse-row .browse-cell:nth-child(6) { display: none; }

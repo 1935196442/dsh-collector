@@ -222,6 +222,19 @@ try {
   assert.match(rpcExport.value.filename, /^collector-all-\d{14}\.csv$/)
   ok('RPC export：返回带 BOM 的 CSV 文本与规范文件名')
 
+  // 跨源对账端点：只有 demo 一个来源，所以「可比统计期」必须是 0 ——
+  // 单来源不许凭空造出对账结论，这正是「双源冗余」承诺的最低门槛。
+  const rpcReconcile = await rpc!.handler('reconcile', { category: 'market' }, undefined, owner) as {
+    ok: boolean
+    value: { compared: number; singleSource: number; divergentCount: number; factsAnalyzed: number; truncated: boolean; groups: unknown[] }
+  }
+  assert.equal(rpcReconcile.ok, true)
+  assert.equal(rpcReconcile.value.compared, 0, '单来源时不得产生可比统计期')
+  assert.equal(rpcReconcile.value.divergentCount, 0, '单来源时不得报分歧')
+  assert.ok(rpcReconcile.value.singleSource > 0, '单来源的统计期应计入 singleSource，而不是被静默丢弃')
+  assert.equal(rpcReconcile.value.truncated, false)
+  ok('RPC reconcile：单来源不造假分歧，singleSource 如实计数')
+
   const guest = await rpc!.handler('query', {}, undefined, { principal: { kind: 'guest' } }) as { ok: boolean; error: { code: string } }
   assert.equal(guest.ok, false)
   assert.equal(guest.error.code, 'collector/forbidden')

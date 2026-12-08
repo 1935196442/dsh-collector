@@ -6,6 +6,7 @@
 import type { CollectorEngine } from '../core/collector.ts'
 import { buildCsv, buildJson } from '../core/export.ts'
 import type { QueryInput } from '../core/query.ts'
+import { reconcileFacts } from '../core/reconcile.ts'
 import { CollectorError, errorMessage } from '../core/util.ts'
 
 export interface UiRpcDeps {
@@ -156,6 +157,33 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
     async query(payload): Promise<unknown> {
       const engine = await deps.engine()
       return await engine.query(queryInput(payload))
+    },
+
+    /**
+     * 跨源对账：把「同标的、同类别、同统计期」的多来源数值放在一起比。
+     *
+     * 为什么单独一条路由而不是塞进 query 的返回值：`QueryResult` 有契约守卫
+     * （`test/regression-contract.ts` 断言键集合与契约完全一致，多带一个键就报错），
+     * 而 client 又不允许 `import` core 的运行时值（会把 Node 依赖打进浏览器 bundle），
+     * 所以计算只能留在宿主侧、用独立路由回传。
+     *
+     * 复用 `queryInput` 的解析：筛选条件与 query 完全同源，窗口/limit/类别口径不会漂。
+     * `truncated` 取本次查询自己的截断标记 —— 对账只覆盖返回的这部分事实。
+     */
+    async reconcile(payload): Promise<unknown> {
+      const engine = await deps.engine()
+      const result = await engine.query(queryInput(payload))
+      const field = typeof payload.field === 'string' && payload.field.trim() !== ''
+        ? payload.field.trim()
+        : undefined
+      const thresholdRaw = Number(payload.thresholdPct)
+      const thresholdPct = Number.isFinite(thresholdRaw) ? Math.max(0, thresholdRaw) : undefined
+      return reconcileFacts(result.facts, {
+        symbol: result.filters.symbol ?? '',
+        ...(field ? { field } : {}),
+        ...(thresholdPct === undefined ? {} : { thresholdPct }),
+        truncated: result.truncated,
+      })
     },
 
     async export(payload): Promise<unknown> {

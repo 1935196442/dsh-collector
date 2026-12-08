@@ -757,4 +757,87 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
   await act(async () => { sTree.unmount() })
 }
 
+// ---- 跨源对账卡片：多源偏差必须自己说话，而不是留给 AI 工具 ----
+{
+  const now = '2026-12-08T00:00:00.000Z'
+  const mkResult = (sources, facts) => ({
+    ...queryResult,
+    filters: { from: '2026-12-01T00:00:00.000Z', to: now, limit: 100 },
+    total: facts.length,
+    returned: facts.length,
+    quality: { ok: facts.length, suspicious: 0, sources },
+    facts,
+  })
+  const marketFacts = [
+    { factId: 'r-1', revision: 1, category: 'market', sourceId: 'binance', symbol: 'BTCUSDT', naturalKey: 'r1', observedAt: '2026-12-07T00:00:00.000Z', period: '2026-12-07', collectedAt: now, ingestedAt: now, rawArchiveId: 'ra1', quality: { status: 'ok', rules: [] }, fields: { close: 100 } },
+    { factId: 'r-2', revision: 1, category: 'market', sourceId: 'okx', symbol: 'BTCUSDT', naturalKey: 'r2', observedAt: '2026-12-07T00:00:00.000Z', period: '2026-12-07', collectedAt: now, ingestedAt: now, rawArchiveId: 'ra2', quality: { status: 'ok', rules: [] }, fields: { close: 104 } },
+  ]
+
+  const divergentReport = {
+    symbol: '', field: 'close', thresholdPct: 1,
+    compared: 1, singleSource: 0, divergentCount: 1, factsAnalyzed: 2, truncated: false,
+    groups: [{
+      symbol: 'BTCUSDT', category: 'market', period: '2026-12-07',
+      observations: [
+        { sourceId: 'binance', factId: 'r-1', revision: 1, value: 100 },
+        { sourceId: 'okx', factId: 'r-2', revision: 1, value: 104 },
+      ],
+      spreadPct: 4, divergent: true,
+    }],
+  }
+  const reconcileCalls = []
+  const rpcR = {
+    async call(channel, method, payload) {
+      if (method === 'overview') return { ok: true, value: { status: { sources: [] } } }
+      if (method === 'query') return { ok: true, value: mkResult(['binance', 'okx'], marketFacts) }
+      if (method === 'reconcile') { reconcileCalls.push(payload); return { ok: true, value: divergentReport } }
+      return { ok: false, error: { code: 'unknown', message: 'unknown' } }
+    },
+  }
+  const translationsR = []
+  let rTree
+  await act(async () => {
+    rTree = create(React.createElement(module.DataBrowse, {
+      rpc: rpcR,
+      t: (key, params) => { translationsR.push([key, params]); return key },
+    }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const rText = JSON.stringify(rTree.toJSON())
+  assert.equal(reconcileCalls.length, 1, '多来源时应发起一次 reconcile 查询')
+  assert.ok(rText.includes('browse.reconcile.title'), '多来源结果应显示跨源对账卡片')
+  assert.ok(rText.includes('browse.reconcile.divergent'), '存在超阈值偏差时应报分歧，而不是显示一致')
+  assert.ok(rText.includes('binance') && rText.includes('okx'), '卡片要列出参与比对的两个来源')
+  assert.ok(rText.includes('4.00%'), '卡片要显示实际偏差率')
+  const divergentParams = translationsR.find(([key]) => key === 'browse.reconcile.divergent')?.[1]
+  assert.equal(divergentParams?.n, 1, '分歧文案要带分歧组数')
+  assert.equal(divergentParams?.c, 1, '分歧文案要带可比统计期数')
+  assert.equal(divergentParams?.p, 1, '分歧文案要带当前阈值，用户才知道口径')
+  console.log('PASS 跨源对账：多源偏差在界面上可见，带来源、偏差率与阈值')
+  await act(async () => { rTree.unmount() })
+
+  // 单来源：compare=0，不渲染卡片（也不能因为“没有分歧”而报「一致」）。
+  const singleCalls = []
+  const rpcS = {
+    async call(channel, method) {
+      if (method === 'overview') return { ok: true, value: { status: { sources: [] } } }
+      if (method === 'query') return { ok: true, value: mkResult(['binance'], [marketFacts[0]]) }
+      if (method === 'reconcile') { singleCalls.push(method); return { ok: true, value: { ...divergentReport, compared: 0, divergentCount: 0, groups: [] } } }
+      return { ok: false, error: { code: 'unknown', message: 'unknown' } }
+    },
+  }
+  let sTree
+  await act(async () => {
+    sTree = create(React.createElement(module.DataBrowse, { rpc: rpcS, t: key => key }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const sText = JSON.stringify(sTree.toJSON())
+  assert.equal(singleCalls.length, 0, '单来源时不应发起对账查询（无从比对）')
+  assert.ok(!sText.includes('browse.reconcile.title'), '单来源时不得渲染对账卡片')
+  assert.ok(!sText.includes('browse.reconcile.ok'), '单来源时不得声称「多来源一致」')
+  console.log('PASS 跨源对账：单来源不占版面、不发多余查询')
+  await act(async () => { sTree.unmount() })
+}
+
 await act(async () => { tree.unmount(); configTree.unmount() })
