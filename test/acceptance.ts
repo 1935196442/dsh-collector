@@ -235,6 +235,45 @@ try {
   assert.equal(rpcReconcile.value.truncated, false)
   ok('RPC reconcile：单来源不造假分歧，singleSource 如实计数')
 
+  // 多源分歧：RPC 必须把阈值参数真正传下去，并把 query 的截断标记带进报告。
+  const rpcFact = (sourceId: string, close: number, revision = 1) => ({
+    factId: `${sourceId}-${revision}`, revision, category: 'market' as const, sourceId,
+    symbol: 'BTCUSDT', naturalKey: `${sourceId}`, observedAt: '2026-12-01T00:00:00.000Z',
+    period: '2026-12-01', collectedAt: '2026-12-01T01:00:00.000Z',
+    ingestedAt: '2026-12-01T01:00:01.000Z', rawArchiveId: 'ra',
+    quality: { status: 'ok' as const, rules: [] }, fields: { close },
+  })
+  const divergentRpc = createCollectorRpc({
+    engine: async () => ({
+      async query(input: Record<string, unknown>) {
+        return {
+          generatedAt: 'x', filters: input, total: 2, returned: 2, truncated: true,
+          order: 'desc', fields: ['close'], quality: { ok: 2, suspicious: 0, sources: ['binance', 'okx'] },
+          facts: [rpcFact('binance', 100), rpcFact('okx', 103)],
+          source: 'index',
+        }
+      },
+    }) as never,
+    version: 'test',
+    logger: { warn: () => {} },
+  })
+  const strict = await divergentRpc('reconcile', { symbol: 'BTCUSDT' }, undefined, owner) as {
+    ok: boolean
+    value: { compared: number; divergentCount: number; truncated: boolean; thresholdPct: number }
+  }
+  assert.equal(strict.ok, true)
+  assert.equal(strict.value.compared, 1)
+  assert.equal(strict.value.divergentCount, 1, '3% 偏差在默认 1% 阈值下应判为分歧')
+  assert.equal(strict.value.thresholdPct, 1)
+  assert.equal(strict.value.truncated, true, '对账报告必须带上查询的截断标记')
+  const lax = await divergentRpc('reconcile', { symbol: 'BTCUSDT', thresholdPct: 5 }, undefined, owner) as {
+    ok: boolean
+    value: { divergentCount: number; thresholdPct: number }
+  }
+  assert.equal(lax.value.thresholdPct, 5, 'thresholdPct 必须真正传到对账层')
+  assert.equal(lax.value.divergentCount, 0, '放宽阈值后同样的 3% 不应再判为分歧')
+  ok('RPC reconcile：多源分歧可检出，阈值与截断标记如实传递')
+
   const guest = await rpc!.handler('query', {}, undefined, { principal: { kind: 'guest' } }) as { ok: boolean; error: { code: string } }
   assert.equal(guest.ok, false)
   assert.equal(guest.error.code, 'collector/forbidden')
