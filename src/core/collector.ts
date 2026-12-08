@@ -15,6 +15,7 @@ import { normalizeFact } from './parse.ts'
 import { validateFact } from './quality.ts'
 import { runQuery, type QueryInput, type QueryResult } from './query.ts'
 import { reconcileFacts, type ReconcileReport } from './reconcile.ts'
+import { coverageOf, type CoverageReport } from './coverage.ts'
 import {
   classifyError, emptyShapeOf, gapHint, healthOf,
   type ConnectivityProbe, type CredentialStatus, type SelfcheckCheck, type SelfcheckReport,
@@ -624,6 +625,34 @@ export class CollectorEngine {
       ...(options.thresholdPct === undefined ? {} : { thresholdPct: options.thresholdPct }),
       truncated: result.truncated,
     })
+  }
+
+  /**
+   * 数据覆盖度：窗口内每个「标的 + 类别」应有多少期、实际采到多少期。
+   *
+   * 为什么不复用 query 的默认 limit：`QueryInput.limit` 默认 100、硬上限 1000，
+   * 而一天的 1 分钟 K 线是 1440 期 —— 用默认值算覆盖度，缺口会被「查不到」伪装成「没采到」，
+   * 覆盖率永远偏低且没人看得出原因。这里显式拉满 1000，并把 `truncated` 一起带出去：
+   * 一旦命中上限，调用方必须知道这个比率是下界而不是事实。
+   *
+   * `expectedIntervalMinutes` 不传时按 `input.source` 在配置里的节奏取；来源未配节奏
+   * （例如宏观月报表达不出来）就不给 expected，此时只有实际期数，不编造缺口。
+   */
+  async coverage(
+    input: QueryInput,
+    options: { expectedIntervalMinutes?: number } = {},
+  ): Promise<CoverageReport & { truncated: boolean }> {
+    const result = await this.query({ limit: 1000, ...input })
+    const configured = options.expectedIntervalMinutes
+      ?? (input.source
+        ? this.runtime.settings().sources.find(source => source.id === input.source)?.expectedIntervalMinutes
+        : undefined)
+    const report = coverageOf(result.facts, {
+      ...(configured === undefined ? {} : { expectedIntervalMinutes: configured }),
+      ...(input.from ? { from: new Date(input.from) } : {}),
+      ...(input.to ? { to: new Date(input.to) } : {}),
+    })
+    return { ...report, truncated: result.truncated }
   }
 
   // ---- 连通性 -------------------------------------------------------------

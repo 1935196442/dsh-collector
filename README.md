@@ -6,7 +6,7 @@
 
 | 环节 | 2.0 的状态 |
 | --- | --- |
-| 头：数据从哪来 | 5 个真实适配器 + 6 条预置来源模板（Binance / OKX / 东财 K线 / 东财新闻 / 东财宏观） |
+| 头：数据从哪来 | 8 个真实适配器 + 15 条预置来源模板（Binance / OKX 现货与合约衍生品、东财 K线 / 新闻 / 宏观 / 实时快照） |
 | 腰：采进来做什么 | 归档、校验、幂等落库（沿用 1.0，语义未变） |
 | 尾：数据给谁用 | 插件页「数据浏览」、`collector_query` / `collector_export` 工具、`ctx.get('collector')` 服务 |
 
@@ -15,11 +15,12 @@
 | 类别 | category | 预置来源 |
 | --- | --- | --- |
 | 加密货币行情 | `market` | `binance-btc-1h`、`okx-btc-1h`（双源冗余） |
-| 全国股市行情 | `market` / `holdings` | `em-index-000001`（上证指数）、`em-stock-000001-pa`（平安银行） |
+| 加密货币衍生品 | `derivatives` | 资金费率 `binance-funding-btc` / `okx-funding-btc`，持仓量 `binance-oi-btc-1h` / `okx-oi-btc-1h`（双源冗余） |
+| 全国股市行情 | `market` / `holdings` | `em-index-000001`（上证指数）、`em-stock-000001-pa`（平安银行）；实时快照 `em-quote-000001`、`em-quote-000001-pa` |
 | 全国大事件 | `news` | `em-news-caijing`（财经新闻栏目） |
-| 全国经济数据 | `macro` | `em-macro-cpi`（东财数据中心 CPI 月度） |
+| 全国经济数据 | `macro` | `em-macro-cpi` / `-ppi` / `-pmi`（月度）、`em-macro-gdp`（季度） |
 
-数据契约 `collector.fact/v1` 未改动；`category` 集合与四类需求本来就匹配。
+数据契约 `collector.fact/v1` 未改动；`category` 集合与四类需求本来就匹配（衍生品复用 `derivatives`）。
 
 ## 职责边界
 
@@ -30,7 +31,7 @@
 - 解析：把来源格式映射为统一事实，保留来源时间、统计期、单位与原始字段；`parse` 是纯函数，归档重放复用它。
 - 校验：结构无效或明确违反来源约束的记录拒绝；跳变等异常标记 `suspicious` 但照常入库。
 - 落库：同一自然键按指纹去重，内容变化追加 revision，旧版本永不覆盖。
-- 暴露：7 个工具、1 个服务、2 个页面（采集 / 数据浏览）、9 个 RPC 端点。
+- 暴露：7 个工具、1 个服务、2 个页面（采集 / 数据浏览）、11 个 RPC 端点。
 
 不做：
 
@@ -75,7 +76,7 @@ dsh plugin --profile desktop add dsh-collector@file:<本项目所在目录>
 ```yaml
 id: binance-btc-1h             # 唯一 id
 label: Binance BTC 1小时 K线
-kind: binance                  # demo | http-json | binance | okx | eastmoney | em-news | em-macro
+kind: binance                  # demo | http-json | binance | okx | eastmoney | em-news | em-macro | binance-deriv | okx-deriv | em-quote
 category: market               # market | news | macro | holdings | derivatives
 enabled: false
 expectedIntervalMinutes: 60    # 用于缺口提示（超过 3 倍视为缺口）
@@ -88,10 +89,14 @@ secid: '1.000001'              # eastmoney 市场.代码
 klt: 101                       # eastmoney 周期：101 日线 / 60 小时线
 column: '344'                  # em-news 栏目号
 reportName: RPT_ECONOMY_CPI    # em-macro 东财数据中心报表名
+dataset: funding               # binance-deriv / okx-deriv：funding（资金费率，8 小时结算点）| openInterest（持仓量，配合 interval）
 rules:
   - { id: close-must-be-positive, kind: range, field: close, min: 0.000001 }
   - { id: close-jump-guard, kind: jump, field: close, maxJumpPct: 20 }
+  - { id: high-not-below-low, kind: invariant, field: high, other: low, op: gte }
 ```
+
+规则四种：`required`（必须有值）、`range`（数值区间，超出记为可疑）、`jump`（与上一版比跳变百分比）、`invariant`（两个字段的二元比较，`op` 取 `gte/lte/gt/lt`，违反直接拒收）。`invariant` 的 `field`、`other`、`op` 缺一即被丢弃并告警——方向猜错会让规则变成「恒通过」或「全量拒收」，两种都是静默失效。
 
 ### 代理与凭据
 
@@ -109,6 +114,8 @@ rules:
 | A 股 K 线 | `{source, secid, klt, date}` |
 | 新闻 | `{source, newsId}`（缺 id 退化为 `{source, title, publishTime}`） |
 | 宏观指标 | `{source, indicatorCode, period}` |
+| 合约衍生品 | `{source, symbol, dataset, point}`（`symbol` 是标的币、`point` 是结算/采样时点） |
+| 实时快照 | `{source, secid, tradingDay}`（一天一条，同日重复抓取覆盖同一条） |
 
 ## 三个出口
 
@@ -156,9 +163,11 @@ rules:
 const collector = ctx.get('collector')          // 无需 inject 也可 get
 const facts = await collector.query({ category: 'market', symbol: 'BTCUSDT', limit: 20 })
 const report = await collector.status()
+// 覆盖度：窗口内「应有多少期 / 实到多少期」，用来发现"有数据但漏了半段"
+const cover = await collector.coverage({ source: 'binance-btc-1h', from, to })
 ```
 
-服务面：`version` / `dataDir` / `query` / `reconcile` / `status` / `collect` / `selfcheck` / `archives` / `executions`。只暴露读与受控触发，不暴露存储与适配器。
+服务面：`version` / `dataDir` / `query` / `reconcile` / `coverage` / `status` / `collect` / `selfcheck` / `archives` / `executions` / `archiveDetail` / `probe`。只暴露读与受控触发，不暴露存储与适配器。
 
 ## 数据目录
 
@@ -205,7 +214,8 @@ npm run live       # 真实接口实采（需要网络），逐源打印结果�
 ## 已知边界
 
 - **未做 24h 连续实跑**：稳定性以 `npm run soak`（300 轮完整采集链路 + 2400 次修订写入 + 堆内存采样）替代，结论与替代方式都写在输出里。
-- 宏观数据只接了东财数据中心的 CPI（`RPT_ECONOMY_CPI`）；统计局 `data.stats.gov.cn` 403、同花顺 `d.10jqka.com.cn` 连接失败，均未接入。要加 GDP/PMI/社融，复制 `em-macro` 来源并换 `reportName` 即可。
+- 宏观数据走东财数据中心：CPI / PPI / PMI（月度）与 GDP（季度）已预置；统计局 `data.stats.gov.cn` 403、同花顺 `d.10jqka.com.cn` 连接失败，均未接入。社融等指标复制 `em-macro` 来源换 `reportName` 即可，主值列在 `src/sources/emMacro.ts` 的 `PRIMARY_VALUE_COLUMN` 里登记（未登记时取第一个数值列）。
+- 衍生品只取资金费率与持仓量两类公开指标（Binance fapi / OKX rubik），未接入逐笔成交与盘口深度。
 - 东财接口有反爬与改版风险：归档已保存原始响应，接口变了可以 `collector_replay` 验证解析改动；单次抓取有条数上限与最小间隔。
 - **可重放窗口 = 归档保留期**：重放依赖 `archives/` 里的原始响应，默认 90 天（`archiveRetentionDays`）到期即被清理。过期后 `facts/` 里的解析结果仍在、仍可查询，但原始响应已删，**无法再重放验证解析改动**。需要长期可重放的类别（如 `macro`、`news`）请在 `archiveRetentionByCategory` 里单独调大保留天数。
 - 采集台的状态与操作来自插件自己的 `/collector` RPC（只接受 owner）；配置编辑仍只在“插件 → 采集插件 → 配置”的卡片里，避免两份配置来源。

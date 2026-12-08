@@ -98,6 +98,8 @@ export const Config = z.object({
     symbol: z.string(),
     unit: z.string(),
     interval: z.string(),
+    // 衍生品用 dataset 区分资金费率与持仓量；settings.ts 会按 kind 剔除不适用字段。
+    dataset: z.string(),
     secid: z.string(),
     klt: z.number(),
     column: z.string(),
@@ -111,6 +113,9 @@ export const Config = z.object({
       min: z.number(),
       max: z.number(),
       maxJumpPct: z.number(),
+      // invariant 的右操作数与该比较方向（gte/lte/gt/lt）。
+      other: z.string(),
+      op: z.string(),
     })),
   })).default(DEFAULT_SOURCES).volatile(),
 })
@@ -391,6 +396,8 @@ export function apply(ctx: Context, config: CollectorConfig): void {
       query: (input: QueryInput): Promise<QueryResult> => engine.query(input),
       /** 跨源对账：与 RPC 的 reconcile 路由共用引擎方法，避免两处口径漂移。 */
       reconcile: (input: QueryInput, options: { field?: string; thresholdPct?: number } = {}) => engine.reconcile(input, options),
+      /** 覆盖度：窗口内应采期数与实采期数，含 truncated 标记（被 limit 截断时比率为下界）。 */
+      coverage: (input: QueryInput, options: { expectedIntervalMinutes?: number } = {}) => engine.coverage(input, options),
       status: () => engine.status(),
       collect: (input: Parameters<CollectorEngine['collect']>[0]) => engine.collect(input),
       selfcheck: (mode: 'quick' | 'deep' = 'quick') => engine.selfcheck(mode),

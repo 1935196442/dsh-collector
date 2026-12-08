@@ -1,0 +1,35 @@
+{
+  "code": "0",
+  "msg": "",
+  "data": [
+    {
+      "instId": "BTC-USDT-SWAP",
+      "fundingRate": "0.0001250000000000",
+      "realizedRate": "0.0001180000000000",
+      "fundingTime": "1795824000000"
+    },
+    {
+      "instId": "BTC-USDT-SWAP",
+      "fundingRate": "-0.0000380000000000",
+      "realizedRate": "-0.0000400000000000",
+      "fundingTime": "1795852800000"
+    },
+    {
+      "instId": "BTC-USDT-SWAP",
+      "fundingRate": "0.0000000000000000",
+      "realizedRate": "0.0000000000000000",
+      "fundingTime": "1795881600000"
+    },
+    {
+      "instId": "BTC-USDT-SWAP",
+      "realizedRate": "0.0000920000000000",
+      "fundingTime": "1795910400000"
+    },
+    {
+      "instId": "BTC-USDT-SWAP",
+      "fundingRate": "0.0000910000000000",
+      "realizedRate": "0.0000950000000000",
+      "fundingTime": "1795939200000"
+    }
+  ]
+}

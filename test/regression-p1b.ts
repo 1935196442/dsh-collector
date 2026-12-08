@@ -19,7 +19,7 @@ import { createHttpJsonAdapter } from '../src/sources/httpJson.ts'
 import { normalizeFact } from '../src/core/parse.ts'
 import { runQuery } from '../src/core/query.ts'
 import { FileStore } from '../src/core/store.ts'
-import { parseTimestamp, assertIsoBound } from '../src/core/util.ts'
+import { parseTimestamp, assertIsoBound, isCollectorError } from '../src/core/util.ts'
 
 let passed = 0
 function ok(name: string): void {
@@ -219,6 +219,30 @@ assert.equal(parseTimestamp(seconds, 't').toISOString(), '2026-11-30T10:40:00.00
 assert.equal(parseTimestamp(seconds * 1000, 't').toISOString(), '2026-11-30T10:40:00.000Z')
 assert.equal(parseTimestamp(seconds, 't').getTime(), parseTimestamp(seconds * 1000, 't').getTime(), '秒与毫秒应得同一时刻')
 ok('时间戳时区：数字时间戳（秒/毫秒）行为保持不变')
+
+// 微秒时间戳：旧实现按毫秒处理会算出万年后的年份（甚至让 toISOString 抛 RangeError）。
+const micros = 1_790_000_000_000_000
+const microsIso = parseTimestamp(micros, 't').toISOString()
+assert.equal(microsIso, new Date(micros / 1000).toISOString(), '微秒应除以 1000 换算成毫秒')
+assert.match(microsIso, /^2026-/, `微秒应落在 2026 年附近，实际 ${microsIso}`)
+ok('时间戳量级：微秒时间戳按微秒识别，不溢出年份')
+
+// 纳秒时间戳：超出秒/毫秒阈值后再除 1e6，不能被 Date 上限吞掉。
+const nanos = 1_790_000_000_000_000_000
+const nanosIso = parseTimestamp(nanos, 't').toISOString()
+assert.equal(nanosIso, new Date(nanos / 1e6).toISOString(), '纳秒应除以 1e6 换算成毫秒')
+assert.match(nanosIso, /^2026-/, `纳秒应落在 2026 年附近，实际 ${nanosIso}`)
+ok('时间戳量级：纳秒时间戳按纳秒识别，不溢出年份')
+
+// 非法数值必须给明确错误，而不是 new Date(NaN) 后由 toISOString 抛 RangeError。
+assert.throws(
+  () => parseTimestamp(Number.NaN, 'observedAt').toISOString(),
+  error => error instanceof Error
+    && error.name !== 'RangeError'
+    && isCollectorError(error, 'COLLECTOR_INVALID_TIMESTAMP')
+    && /observedAt/.test(error.message),
+)
+ok('时间戳量级：非法数值抛 CollectorError 而不是 RangeError')
 
 // 非法输入仍然抛错。
 assert.throws(() => parseTimestamp('不是时间', 'observedAt'), /不是可解释的时间/)

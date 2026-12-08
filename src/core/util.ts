@@ -62,16 +62,49 @@ function normalizeToUtc(text: string): string {
   return `${trimmed.replace(' ', 'T')}Z`
 }
 
-export function parseTimestamp(value: unknown, field: string): Date {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    const ms = value > 1e12 ? value : value * 1000
-    return new Date(ms)
+/** Date 能表示的绝对毫秒上限（±100,000,000 天）；越界时 toISOString 会抛 RangeError。 */
+const MAX_DATE_MS = 8.64e15
+
+/**
+ * 把来源时间归一成 UTC 毫秒。
+ *
+ * 数字时间戳按量级分段，而不是 `> 1e12 ? ms : s * 1000` 一刀切：
+ * 秒 / 毫秒 / 微秒 / 纳秒在交易所与行情接口里都出现过，微秒被当毫秒会算出万年后的年份，
+ * 纳秒则直接溢出 Date；随后 `.toISOString()` 抛 RangeError，被上层误报成 STRUCTURE_INVALID。
+ * 这里先缩放到毫秒、再校验可表示范围，越界和非法输入统一给明确错误，便于归因。
+ *
+ * `unit: 'ms'` 供「已经算好的 epoch 毫秒」使用（例如 K 线周期区间）：
+ * 这类数字不能再被当成秒放大，否则早于 1973 年的毫秒值会被解释错。
+ */
+export function toUtcMs(value: unknown, field: string, unit: 'auto' | 'ms' = 'auto'): number {
+  const invalid = (detail?: string): CollectorError => new CollectorError(
+    'COLLECTOR_INVALID_TIMESTAMP',
+    `${field} 不是可解释的时间：${String(value)}${detail ? `（${detail}）` : ''}`,
+  )
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw invalid()
+    const magnitude = Math.abs(value)
+    const ms = unit === 'ms'
+      ? value
+      : magnitude < 1e11
+        ? value * 1000          // 秒
+        : magnitude < 1e14
+          ? value               // 毫秒
+          : magnitude < 1e17
+            ? value / 1000      // 微秒
+            : value / 1e6       // 纳秒
+    if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) throw invalid('超出 Date 可表示范围')
+    return ms
   }
   if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = new Date(normalizeToUtc(value))
-    if (!Number.isNaN(parsed.getTime())) return parsed
+    const parsed = Date.parse(normalizeToUtc(value))
+    if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS) return parsed
   }
-  throw new Error(`${field} 不是可解释的时间：${String(value)}`)
+  throw invalid()
+}
+
+export function parseTimestamp(value: unknown, field: string): Date {
+  return new Date(toUtcMs(value, field))
 }
 
 export function assertIsoBound(value: string | undefined, field: string): Date | undefined {

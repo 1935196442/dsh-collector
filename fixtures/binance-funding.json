@@ -1,0 +1,31 @@
+[
+  {
+    "symbol": "BTCUSDT",
+    "fundingTime": 1795824000000,
+    "fundingRate": "0.00012300",
+    "markPrice": "63412.50000000"
+  },
+  {
+    "symbol": "BTCUSDT",
+    "fundingTime": 1795852800000,
+    "fundingRate": "-0.00004500",
+    "markPrice": "63210.10000000"
+  },
+  {
+    "symbol": "BTCUSDT",
+    "fundingTime": 1795881600000,
+    "fundingRate": "0.00000000",
+    "markPrice": "63000.00000000"
+  },
+  {
+    "symbol": "BTCUSDT",
+    "fundingTime": 1795910400000,
+    "markPrice": "62800.00000000"
+  },
+  {
+    "symbol": "BTCUSDT",
+    "fundingTime": 1795939200000,
+    "fundingRate": "0.00008700",
+    "markPrice": "62550.30000000"
+  }
+]

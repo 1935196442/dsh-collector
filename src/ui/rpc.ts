@@ -183,6 +183,21 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
       })
     },
 
+    /**
+     * 数据覆盖度：窗口内每个「标的 + 类别」应有多少期、实到多少期。
+     *
+     * 与 reconcile 同源：都用 `queryInput` 解析筛选条件，计算都留在宿主侧的
+     * `engine.coverage`，client 只拿结果（core 的运行时值不能进浏览器 bundle）。
+     */
+    async coverage(payload): Promise<unknown> {
+      const engine = await deps.engine()
+      const intervalRaw = Number(payload.expectedIntervalMinutes)
+      const expectedIntervalMinutes = Number.isFinite(intervalRaw) && intervalRaw > 0 ? intervalRaw : undefined
+      return await engine.coverage(queryInput(payload), {
+        ...(expectedIntervalMinutes === undefined ? {} : { expectedIntervalMinutes }),
+      })
+    },
+
     async export(payload): Promise<unknown> {
       const engine = await deps.engine()
       const result = await engine.query(queryInput(payload))

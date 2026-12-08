@@ -70,7 +70,10 @@ function normalizeRange(
 }
 
 /** 规则种类：与 `QualityRule.kind` 保持同步。 */
-const RULE_KINDS = ['required', 'range', 'jump'] as const
+const RULE_KINDS = ['required', 'range', 'jump', 'invariant'] as const
+
+/** `invariant` 的比较方向，与 `QualityRule.op` 保持同步。 */
+const INVARIANT_OPS = ['gte', 'lte', 'gt', 'lt'] as const
 
 /**
  * 质量规则的逐项校验。
@@ -159,7 +162,7 @@ function normalizeRules(value: unknown, sourceId: string): { rules: QualityRule[
       rule.field = field
       if (min !== undefined) rule.min = min
       if (max !== undefined) rule.max = max
-    } else {
+    } else if (kind === 'jump') {
       // jump：拿上一版同字段比较，必须同时有 field 和正的 maxJumpPct。
       if (!field) {
         warnings.push(`来源 ${sourceId}：规则「${id}」（jump）缺少 field，已丢弃`)
@@ -172,6 +175,34 @@ function normalizeRules(value: unknown, sourceId: string): { rules: QualityRule[
       }
       rule.field = field
       rule.maxJumpPct = maxJumpPct
+    } else {
+      // invariant：字段间的二元比较（high ≥ low、close ≤ high…）。
+      // field / other / op 三者缺一都不可推断：op 猜错会把「恒通过」和「全量拒收」这两种
+      // 极端结果伪装成正常配置，所以不设隐式默认，缺 op 直接丢弃并告警。
+      const other = asString(raw.other)
+      if (!field) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（invariant）缺少 field，已丢弃`)
+        continue
+      }
+      if (!other) {
+        warnings.push(`来源 ${sourceId}：规则「${id}」（invariant）缺少 other，已丢弃`)
+        continue
+      }
+      if (other === field) {
+        // 自己和自己比：gte/lte/gt/lt 里只有 gt/lt 恒不成立，其余恒成立，都是配置笔误。
+        warnings.push(`来源 ${sourceId}：规则「${id}」（invariant）的 other 与 field 相同（${field}），已丢弃`)
+        continue
+      }
+      const op = raw.op
+      if (typeof op !== 'string' || !(INVARIANT_OPS as readonly string[]).includes(op)) {
+        warnings.push(
+          `来源 ${sourceId}：规则「${id}」（invariant）的 op「${String(op)}」无效，已丢弃（支持：${INVARIANT_OPS.join(' / ')}）`,
+        )
+        continue
+      }
+      rule.field = field
+      rule.other = other
+      rule.op = op as QualityRule['op']
     }
 
     seen.add(id)

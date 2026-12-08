@@ -16,6 +16,7 @@ import type { QualityRule } from '../core/quality.ts'
 export type SourceKind =
   | 'demo' | 'http-json'
   | 'binance' | 'okx' | 'eastmoney' | 'em-news' | 'em-macro'
+  | 'binance-deriv' | 'okx-deriv' | 'em-quote'
 
 /** 所有 kind 共有的字段。 */
 export interface SourceCommon {
@@ -86,6 +87,41 @@ export interface EmMacroSource extends SourceCommon {
   reportName?: string
 }
 
+/**
+ * 币安合约衍生品：资金费率是 8 小时结算点，持仓量是等间隔采样点。
+ * 二者都是「时点值」而非区间 K 线，用 dataset 区分，避免把两种口径塞进同一条自然键。
+ */
+export interface BinanceDerivSource extends SourceCommon {
+  kind: 'binance-deriv'
+  /** 合约交易对，如 BTCUSDT。 */
+  symbol?: string
+  /** 资金费率 / 持仓量历史。 */
+  dataset?: 'funding' | 'openInterest'
+  /** 持仓量采样周期：5m/15m/30m/1h/2h/4h/6h/12h/1d；资金费率不使用。 */
+  interval?: string
+  /** 计价币；省略时按合约后缀推断。 */
+  unit?: string
+}
+
+/** OKX 衍生品： funding-rate-history 返回时点费率，rubik 返回 [时间戳, 持仓量, 成交量] 数组行。 */
+export interface OkxDerivSource extends SourceCommon {
+  kind: 'okx-deriv'
+  /** 实例 id，如 BTC-USDT-SWAP。 */
+  symbol?: string
+  dataset?: 'funding' | 'openInterest'
+  /** 持仓量统计周期（OKX 口径，如 1H）；资金费率不使用。 */
+  interval?: string
+  unit?: string
+}
+
+/** 东财实时快照：一天一条（自然键含交易日），取数时点由 f86 决定。 */
+export interface EmQuoteSource extends SourceCommon {
+  kind: 'em-quote'
+  /** 市场.代码，如 1.000001。 */
+  secid?: string
+  unit?: string
+}
+
 export type SourceConfig =
   | DemoSource
   | HttpJsonSource
@@ -94,6 +130,9 @@ export type SourceConfig =
   | EastmoneySource
   | EmNewsSource
   | EmMacroSource
+  | BinanceDerivSource
+  | OkxDerivSource
+  | EmQuoteSource
 
 /** 按 kind 取对应的配置类型，适配器实现用它声明自己只接受某一种。 */
 export type SourceConfigOf<K extends SourceKind> = Extract<SourceConfig, { kind: K }>
@@ -107,6 +146,9 @@ export const KIND_SPECIFIC_FIELDS: Record<SourceKind, readonly string[]> = {
   'eastmoney': ['secid', 'klt', 'unit'],
   'em-news': ['column'],
   'em-macro': ['reportName'],
+  'binance-deriv': ['symbol', 'dataset', 'interval', 'unit'],
+  'okx-deriv': ['symbol', 'dataset', 'interval', 'unit'],
+  'em-quote': ['secid', 'unit'],
 }
 
 export const SOURCE_KINDS = Object.keys(KIND_SPECIFIC_FIELDS) as SourceKind[]

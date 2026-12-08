@@ -120,6 +120,7 @@ try {
       status(): Promise<{ sources: { health: string }[]; storage: { facts: number } }>
       collect(input: Record<string, unknown>): Promise<{ counts: { written: number } }>
       reconcile(input: Record<string, unknown>): Promise<{ compared: number; singleSource: number; divergentCount: number }>
+      coverage(input: Record<string, unknown>): Promise<{ periods: number; buckets: { actual: number }[]; truncated: boolean }>
       dataDir: string
     },
     'ctx.get("collector") 服务',
@@ -149,6 +150,18 @@ try {
   assert.equal(serviceReconcile.divergentCount, 0, '单来源时服务面不得报分歧')
   assert.ok(serviceReconcile.singleSource > 0, '单来源的统计期应计入 singleSource')
   ok('服务面 reconcile：ctx.get("collector").reconcile 可用，单来源不造假分歧')
+
+  // 覆盖度：demo 写入 6 条、只有一个来源且配置里没有 expectedIntervalMinutes，
+  // 所以这里能验证的是「实际期数如实统计、没有期望值时不编造缺口/比率」。
+  const serviceCoverage = await collector.coverage({ category: 'market' })
+  assert.ok(serviceCoverage.buckets.length > 0, '覆盖度必须给出分桶')
+  assert.equal(
+    serviceCoverage.buckets.reduce((sum, bucket) => sum + bucket.actual, 0),
+    6,
+    '实际期数之和应等于已落库事实数',
+  )
+  assert.equal(serviceCoverage.truncated, false, '6 条远未触达 limit，不应标记截断')
+  ok('服务面 coverage：实际期数如实统计，未配置节奏时不编造缺口')
 
   const queryTool = tools.get('collector_query')
   assert.ok(queryTool)
@@ -289,6 +302,37 @@ try {
   assert.equal(forwards[1].options.thresholdPct, 5, 'thresholdPct 必须真正传到引擎')
   assert.equal(forwards[1].options.field, 'close', 'field 应去空白后转发')
   ok('RPC reconcile：阈值与字段转发给引擎，返回值进 { ok, value } 信封')
+
+  // 覆盖度端点：同样只做参数解析与信封包装，真实计算在 core/coverage.ts（test/coverage.ts 覆盖）。
+  // 这里要证明的是「未给节奏不编造默认值」「非法节奏被丢弃」「返回值原样回传」。
+  const coverageCalls: { input: Record<string, unknown>; options: { expectedIntervalMinutes?: number } }[] = []
+  const cannedCoverage = { periods: 3, byCategory: [], buckets: [], truncated: true }
+  const coverageRpc = createCollectorRpc({
+    engine: async () => ({
+      async coverage(input: Record<string, unknown>, options: { expectedIntervalMinutes?: number } = {}) {
+        coverageCalls.push({ input, options })
+        return cannedCoverage
+      },
+    }) as never,
+    version: 'test',
+    logger: { warn: () => {} },
+  })
+  const coveragePlain = await coverageRpc('coverage', { source: 'binance-btc-1h' }, undefined, owner) as {
+    ok: boolean
+    value: typeof cannedCoverage
+  }
+  assert.equal(coveragePlain.ok, true)
+  assert.equal(coveragePlain.value, cannedCoverage, '路由应把引擎返回值原样放进 ok 信封')
+  assert.equal('expectedIntervalMinutes' in coverageCalls[0].options, false, '未给节奏时不应编造默认值')
+  const coverageTuned = await coverageRpc('coverage', { source: 'binance-btc-1h', expectedIntervalMinutes: '60' }, undefined, owner) as {
+    ok: boolean
+  }
+  assert.equal(coverageTuned.ok, true)
+  assert.equal(coverageCalls[1].options.expectedIntervalMinutes, 60, '节奏应转成数字后转发')
+  const coverageBad = await coverageRpc('coverage', { expectedIntervalMinutes: -5 }, undefined, owner) as { ok: boolean }
+  assert.equal(coverageBad.ok, true)
+  assert.equal('expectedIntervalMinutes' in coverageCalls[2].options, false, '负数节奏应被丢弃而不是原样下发')
+  ok('RPC coverage：节奏转发与非法值丢弃正确，返回值进 { ok, value } 信封')
 
   const guest = await rpc!.handler('query', {}, undefined, { principal: { kind: 'guest' } }) as { ok: boolean; error: { code: string } }
   assert.equal(guest.ok, false)

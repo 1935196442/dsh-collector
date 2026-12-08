@@ -253,7 +253,7 @@ export function createEastmoneyAdapter(source: EastmoneySource): SourceAdapter {
             high: toNumber(parts[3]),
             low: toNumber(parts[4]),
             volume: toNumber(parts[5]),
-            amount: toNumber(parts[6]),
+            turnover: toNumber(parts[6]),
             amplitude: toNumber(parts[7]),
           },
         }

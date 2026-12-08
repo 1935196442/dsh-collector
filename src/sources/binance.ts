@@ -117,7 +117,7 @@ export function createBinanceAdapter(source: BinanceSource): SourceAdapter {
             low: toNumber(row[3]),
             close: toNumber(row[4]),
             volume: toNumber(row[5]),
-            quoteVolume: toNumber(row[7]),
+            turnover: toNumber(row[7]),
             trades: toNumber(row[8]),
             openTime,
             closeTime,

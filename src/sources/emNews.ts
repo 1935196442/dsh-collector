@@ -28,6 +28,25 @@ interface NewsItem {
   uniqueUrl?: string
 }
 
+/** 已带时区或纯日期的写法不再补偏移，避免把 `...Z` 拼成 `...Z+08:00`。 */
+const HAS_TIMEZONE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
+
+/**
+ * 东财 showTime 是北京时间裸串；直接交给 parseTimestamp 会按 UTC 落库，
+ * 使新闻时间比真实晚 8 小时。这里显式拼 `+08:00` 后再归一成 UTC。
+ * 解析失败返回 undefined：单条脏时间不该让整批新闻失效，交由下游质量校验兜底。
+ */
+function showTimeToIso(showTime: string | undefined): string | undefined {
+  const raw = showTime?.trim()
+  if (!raw) return undefined
+  const explicit = HAS_TIMEZONE.test(raw) || DATE_ONLY.test(raw)
+    ? raw
+    : `${raw.replace(' ', 'T')}+08:00`
+  const ms = Date.parse(explicit)
+  return Number.isNaN(ms) ? undefined : new Date(ms).toISOString()
+}
+
 function traceId(): string {
   return `trace-${Date.now()}-${randomBytes(3).toString('hex')}`
 }
@@ -98,7 +117,11 @@ export function createEmNewsAdapter(source: EmNewsSource): SourceAdapter {
           throw new Error(`响应不是合法 JSON：${errorMessage(error)}`)
         }
         if (items.length === 0) break
-        const oldestMs = Math.min(...items.map(item => Date.parse(item.showTime ?? '')).filter(Number.isFinite))
+        // 翻页终止判断同样要按北京时间归一，否则 UTC+8 机器上会提前停翻、漏掉窗口尾部的新闻。
+        const oldestMs = Math.min(...items
+          .map(item => showTimeToIso(item.showTime))
+          .filter((iso): iso is string => iso !== undefined)
+          .map(iso => Date.parse(iso)))
         if (Number.isFinite(oldestMs) && oldestMs < context.from.getTime()) break // 已翻到窗口外，停止
         if (items.length < PAGE_LIMIT) break // 没有下一页了
         if (page === MAX_PAGES) truncated = true
@@ -128,7 +151,7 @@ export function createEmNewsAdapter(source: EmNewsSource): SourceAdapter {
       const seen = new Set<string>()
       let skipped = 0
       for (const item of list) {
-        const publishedAt = item.showTime?.trim() || undefined
+        const publishedAt = showTimeToIso(item.showTime)
         const title = item.title?.trim() || ''
         const newsId = item.code?.trim() || undefined
         const url = item.url?.trim() || item.uniqueUrl?.trim() || ''

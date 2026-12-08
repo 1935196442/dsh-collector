@@ -1,5 +1,7 @@
 /** 适配器共用的小工具：请求头、条数上限、时间与窗口过滤。纯函数，不联网。 */
 
+import { toUtcMs } from '../core/util.ts'
+
 export const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 export const EM_REFERER = 'https://quote.eastmoney.com/'
 
@@ -18,6 +20,23 @@ export function toNumber(value: unknown): number {
 }
 
 /**
+ * 严格数值：只认有限数字或十进制字符串，其余（null / 空串 / 布尔 / '-' / 十六进制）一律 undefined。
+ *
+ * 为什么不能直接用 `Number`：`Number(null)`、`Number('')`、`Number(false)`、`Number(' ')`
+ * 全是 0。行情接口用 `null` 表示「这一项没有」，用 `'-'` 表示停牌/无数据；一旦被换算成 0，
+ * 持仓量、成交额、价格就凭空多出一个"真实的 0"，质量规则和覆盖度统计都会当真值处理。
+ */
+export function finiteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  if (text === '') return undefined
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return undefined
+  const numeric = Number(text)
+  return Number.isFinite(numeric) ? numeric : undefined
+}
+
+/**
  * 窗口过滤：时间戳落在 [from, to] 内才保留。边界缺省不拦；
  * 时间戳无法解析时放行（交给下游质量校验与入库归一化处理）。
  *
@@ -33,8 +52,15 @@ export function inWindow(
 ): boolean {
   const stamp = observedAt ?? publishedAt
   if (!stamp) return true
-  const t = Date.parse(stamp)
-  if (Number.isNaN(t)) return true
+  let t: number
+  try {
+    // 必须走与落库同一套 UTC 归一：Date.parse 的无时区串按机器本地时区解释，
+    // 会让窗口边界随部署机漂移（UTC+8 上「2026-11-30 16:12:21」被当成 08:12Z）。
+    t = toUtcMs(stamp, 'observedAt')
+  } catch {
+    // 过滤阶段保持宽松：无法解析时放行，交给下游质量校验与入库归一化处理。
+    return true
+  }
   if (from && t < from.getTime()) return false
   if (to && t > to.getTime()) return false
   return true
@@ -56,8 +82,17 @@ export function inPeriodWindow(
   from?: Date,
   to?: Date,
 ): boolean {
-  if (!Number.isFinite(periodStartMs) || !Number.isFinite(periodEndMs)) return true
-  if (from && periodEndMs < from.getTime()) return false
-  if (to && periodStartMs > to.getTime()) return false
+  let start: number
+  let end: number
+  try {
+    // 与 inWindow 共用同一套数值校验（'ms' 表示入参已是 epoch 毫秒，不能被二次缩放）。
+    start = toUtcMs(periodStartMs, 'periodStart', 'ms')
+    end = toUtcMs(periodEndMs, 'periodEnd', 'ms')
+  } catch {
+    // 单条脏周期不该让整批事实被误丢，与 inWindow 的宽松策略保持一致。
+    return true
+  }
+  if (from && end < from.getTime()) return false
+  if (to && start > to.getTime()) return false
   return true
 }

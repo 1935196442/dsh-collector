@@ -5,7 +5,7 @@
 
 import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
-import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
+import { CollectorError, errorMessage, redactUrl, stableStringify } from '../core/util.ts'
 import type { FetchContext, ParseContext, RawFetch, SourceAdapter, OkxSource } from './types.ts'
 import { USER_AGENT, inWindow, isoFromMs, toNumber } from './shared.ts'
 
@@ -16,14 +16,42 @@ const PAGE_LIMIT = 100
 const MAX_PAGES = 40
 const DEFAULT_MIN_INTERVAL_MS = 1000
 
+/** OKX bar → 周期毫秒。3M 按 90 天算，与接口的大致自然月口径对齐。 */
 const BAR_MS: Record<string, number> = {
   '1m': 60_000, '3m': 180_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000,
-  '1H': 3_600_000, '4H': 14_400_000, '1D': 86_400_000, '1W': 604_800_000, '1M': 2_592_000_000,
+  '1H': 3_600_000, '2H': 7_200_000, '4H': 14_400_000, '6H': 21_600_000, '12H': 43_200_000,
+  '1D': 86_400_000, '2D': 172_800_000, '3D': 259_200_000,
+  '1W': 604_800_000, '1M': 2_592_000_000, '3M': 7_776_000_000,
+}
+
+/** 配置里写了不支持的 bar 时明确报错：静默按 1h 算会同时写错 period 与 observedAt。 */
+function barMsOf(bar: string): number {
+  const ms = BAR_MS[bar]
+  if (ms === undefined) {
+    throw new CollectorError(
+      'COLLECTOR_UNSUPPORTED_INTERVAL',
+      `OKX 不支持周期 ${bar}；支持的周期：${Object.keys(BAR_MS).join(' / ')}`,
+    )
+  }
+  return ms
 }
 
 /** BTC-USDT → BTCUSDT。 */
 function normalizeSymbol(instId: string): string {
   return instId.toUpperCase().replaceAll('-', '')
+}
+
+/**
+ * 从交易对后缀推断计价币（与 Binance 同款后缀表，在本文件内实现避免跨来源耦合）。
+ * 原来的 `symbol.slice(-4)` 会把 BTCEUR 截成 CEUR，单位口径随交易对长度漂移。
+ */
+function quoteAsset(symbol: string): string {
+  const upper = symbol.toUpperCase()
+  const known = ['USDT', 'USDC', 'FDUSD', 'BTC', 'ETH', 'BNB', 'EUR', 'TRY']
+  for (const candidate of known) {
+    if (upper.endsWith(candidate)) return candidate
+  }
+  return upper.slice(-4)
 }
 
 export function createOkxAdapter(source: OkxSource): SourceAdapter {
@@ -111,7 +139,7 @@ export function createOkxAdapter(source: OkxSource): SourceAdapter {
       const instId = source.symbol ?? 'BTC-USDT'
       const symbol = normalizeSymbol(instId)
       const bar = source.interval ?? '1H'
-      const barMs = BAR_MS[bar] ?? 3_600_000
+      const barMs = barMsOf(bar)
       const facts: CandidateFact[] = []
 
       for (const row of rows) {
@@ -122,7 +150,7 @@ export function createOkxAdapter(source: OkxSource): SourceAdapter {
         const fact: CandidateFact = {
           naturalKey: stableStringify({ source: source.id, symbol, interval: bar, openTime }),
           symbol,
-          unit: symbol.endsWith('USDT') ? 'USDT' : symbol.slice(-4),
+          unit: quoteAsset(symbol),
           observedAt: closeTime,
           period: `${openTime}/${closeTime}`,
           fields: {
@@ -131,7 +159,7 @@ export function createOkxAdapter(source: OkxSource): SourceAdapter {
             low: toNumber(row[3]),
             close: toNumber(row[4]),
             volume: toNumber(row[5]),
-            quoteVolume: toNumber(row[7]),
+            turnover: toNumber(row[7]),
             openTime,
             closeTime,
           },

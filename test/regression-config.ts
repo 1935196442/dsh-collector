@@ -41,6 +41,10 @@ const BASE = { id: 'x', label: 'X', category: 'market', enabled: true }
     const specific = KIND_SPECIFIC_FIELDS[source.kind]
     for (const field of specific) {
       if (field === 'unit') continue
+      // 资金费率是「按结算点」的时点值，没有周期参数：只有持仓量才需要 interval。
+      // 强行给 funding 模板塞一个 interval 会落进适配器的周期白名单校验，
+      // 反而把一个不存在的配置项变成「回退告警」。
+      if (field === 'interval' && (source as unknown as Record<string, unknown>).dataset === 'funding') continue
       assert.ok(
         (source as unknown as Record<string, unknown>)[field] !== undefined,
         `预置来源 ${source.id}（${source.kind}）应显式配置 ${field}`,
@@ -144,7 +148,13 @@ const BASE = { id: 'x', label: 'X', category: 'market', enabled: true }
 // ---- 7. kind 清单自洽 --------------------------------------------------------
 
 {
-  assert.equal(SOURCE_KINDS.length, 7, `当前应有 7 种 kind，实际 ${SOURCE_KINDS.length}`)
+  // 写全清单而不是只比数量：新增 kind 时必须显式来这里登记，
+  // 数量对比只能说「多了/少了」，说不出多的是哪一个。
+  assert.deepEqual(
+    [...SOURCE_KINDS].sort(),
+    ['binance', 'binance-deriv', 'demo', 'eastmoney', 'em-macro', 'em-news', 'em-quote', 'http-json', 'okx', 'okx-deriv'],
+    `kind 清单发生变化：${SOURCE_KINDS.join(' / ')}`,
+  )
   for (const kind of SOURCE_KINDS) {
     assert.ok(KIND_SPECIFIC_FIELDS[kind] !== undefined, `${kind} 必须登记专属字段表（可以为空）`)
   }
@@ -163,12 +173,15 @@ const BASE = { id: 'x', label: 'X', category: 'market', enabled: true }
       { id: 'price-band', kind: 'range', field: 'price', min: 0, max: 1e6 },
       { id: 'only-max', kind: 'range', field: 'price', max: 100 },
       { id: 'no-jump', kind: 'jump', field: 'price', maxJumpPct: 20 },
+      { id: 'ohlc-order', kind: 'invariant', field: 'high', other: 'low', op: 'gte' },
     ],
   })
   assert.ok(good.source, '合法规则不应影响来源本身')
-  assert.equal(good.source!.rules!.length, 4, '4 条合法规则都要留下')
+  assert.equal(good.source!.rules!.length, 5, '5 条合法规则都要留下')
   assert.equal(good.source!.rules![1].id, 'price-band', 'id 必须原样保留')
   assert.equal(good.source!.rules![3].maxJumpPct, 20)
+  assert.equal(good.source!.rules![4].op, 'gte', 'invariant 的比较方向必须原样保留')
+  assert.equal(good.source!.rules![4].other, 'low', 'invariant 的右操作数必须原样保留')
 
   // 各类坏规则：一律丢弃 + 告警，且不污染其余合法规则。
   const cases: Array<{ name: string; rule: unknown; hint: string }> = [
@@ -180,6 +193,12 @@ const BASE = { id: 'x', label: 'X', category: 'market', enabled: true }
     { name: 'range 无边界', rule: { id: 'r6', kind: 'range', field: 'p' }, hint: 'min' },
     { name: 'jump 缺 maxJumpPct', rule: { id: 'r7', kind: 'jump', field: 'p' }, hint: 'maxJumpPct' },
     { name: 'jump 的 maxJumpPct 为 0', rule: { id: 'r8', kind: 'jump', field: 'p', maxJumpPct: 0 }, hint: 'maxJumpPct' },
+    // invariant：三者缺一都会让「恒通过 / 全量拒收」伪装成正常配置，必须逐项卡死。
+    { name: 'invariant 缺 field', rule: { id: 'r9', kind: 'invariant', other: 'p', op: 'gte' }, hint: 'field' },
+    { name: 'invariant 缺 other', rule: { id: 'r10', kind: 'invariant', field: 'p', op: 'gte' }, hint: 'other' },
+    { name: 'invariant 的 other 与 field 相同', rule: { id: 'r11', kind: 'invariant', field: 'p', other: 'p', op: 'gte' }, hint: 'other' },
+    { name: 'invariant 的 op 无效', rule: { id: 'r12', kind: 'invariant', field: 'p', other: 'q', op: 'ge' }, hint: 'op' },
+    { name: 'invariant 缺 op', rule: { id: 'r13', kind: 'invariant', field: 'p', other: 'q' }, hint: 'op' },
     { name: '缺 id', rule: { kind: 'range', field: 'p', max: 1 }, hint: 'id' },
     { name: '不是对象', rule: 'range', hint: '对象' },
   ]

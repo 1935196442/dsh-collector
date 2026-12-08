@@ -13,12 +13,15 @@
  */
 
 import { createBinanceAdapter } from './binance.ts'
+import { createBinanceDerivAdapter } from './binanceDeriv.ts'
 import { createEmMacroAdapter } from './emMacro.ts'
+import { createEmQuoteAdapter } from './emQuote.ts'
 import { createEmNewsAdapter } from './emNews.ts'
 import { createDemoAdapter } from './demo.ts'
 import { createEastmoneyAdapter } from './eastmoney.ts'
 import { createHttpJsonAdapter } from './httpJson.ts'
 import { createOkxAdapter } from './okx.ts'
+import { createOkxDerivAdapter } from './okxDeriv.ts'
 import type { SourceAdapter, SourceConfig } from './types.ts'
 import { CollectorError } from '../core/util.ts'
 
@@ -38,6 +41,12 @@ export function createAdapter(source: SourceConfig): SourceAdapter {
       return createEmNewsAdapter(source)
     case 'em-macro':
       return createEmMacroAdapter(source)
+    case 'binance-deriv':
+      return createBinanceDerivAdapter(source)
+    case 'okx-deriv':
+      return createOkxDerivAdapter(source)
+    case 'em-quote':
+      return createEmQuoteAdapter(source)
     default:
       // 穷尽性检查：新增 kind 却忘了写 case 时，这一行会编译失败。
       throw new CollectorError(

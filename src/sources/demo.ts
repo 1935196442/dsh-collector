@@ -79,7 +79,8 @@ export function createDemoAdapter(source: DemoSource): SourceAdapter {
         return {
           naturalKey: JSON.stringify({ source: source.id, symbol, interval, openTime: record.openTime }),
           symbol,
-          unit: fixture.unit ?? source.label,
+          // source.label 是中文展示名，不是计量单位；缺失就留空，由上层默认单位兜底。
+          unit: fixture.unit,
           observedAt: record.closeTime,
           period: `${record.openTime}/${record.closeTime}`,
           fields: {

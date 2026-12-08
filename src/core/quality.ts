@@ -5,7 +5,7 @@
 
 import type { CandidateFact, QualityVerdict } from './contract.ts'
 
-export type RuleKind = 'required' | 'range' | 'jump'
+export type RuleKind = 'required' | 'range' | 'jump' | 'invariant'
 
 export interface QualityRule {
   id: string
@@ -14,6 +14,16 @@ export interface QualityRule {
   min?: number
   max?: number
   maxJumpPct?: number
+  /**
+   * `invariant` 的右操作数字段。
+   *
+   * 为什么不做成专门的 `ohlc` 规则：K 线内部约束是「两个字段之间的大小关系」这一族
+   * （high ≥ low、close ≤ high、close ≥ low、high ≥ open…），拆成通用二元比较后
+   * 新增约束只是加一条配置，不用再改校验器。配置侧只需要一个 other + op。
+   */
+  other?: string
+  /** `invariant` 的比较方向，默认 `gte`。 */
+  op?: 'gte' | 'lte' | 'gt' | 'lt'
 }
 
 export interface QualityDecision {
@@ -124,6 +134,32 @@ export function validateFact(
             message: `字段 ${rule.field ?? ''} 超出允许范围：${numeric}`,
             rule: rule.id,
             value: numeric,
+          },
+        }
+      }
+      continue
+    }
+
+    if (rule.kind === 'invariant') {
+      const left = fieldValue(fact, rule.field)
+      const right = fieldValue(fact, rule.other)
+      // 任一缺失/非数值就跳过：要求"必须有值"是 required 的职责，
+      // 混进来会让所有不带该字段的来源（例如新闻）整批被拒。
+      if (isBlank(left) || isBlank(right)) continue
+      const a = strictNumber(left)
+      const b = strictNumber(right)
+      if (a === undefined || b === undefined) continue
+      const op = rule.op ?? 'gte'
+      const satisfied = op === 'gte' ? a >= b : op === 'lte' ? a <= b : op === 'gt' ? a > b : a < b
+      if (!satisfied) {
+        return {
+          decision: 'reject',
+          verdict: { status: 'ok', rules: [] },
+          reason: {
+            code: 'CONSTRAINT_VIOLATED',
+            message: `字段 ${rule.field ?? ''} 与 ${rule.other ?? ''} 不满足 ${op}：${a} / ${b}`,
+            rule: rule.id,
+            value: a,
           },
         }
       }
