@@ -838,6 +838,43 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
   assert.ok(!sText.includes('browse.reconcile.ok'), '单来源时不得声称「多来源一致」')
   console.log('PASS 跨源对账：单来源不占版面、不发多余查询')
   await act(async () => { sTree.unmount() })
+
+  // 分歧超过 8 条：卡片只列前 8 条，但必须自己说明「还有 N 条没展示」。
+  const manyGroups = Array.from({ length: 11 }, (_, index) => ({
+    symbol: 'BTCUSDT', category: 'market', period: `2026-12-0${(index % 9) + 1}`,
+    observations: [
+      { sourceId: 'binance', factId: `m${index}-a`, revision: 1, value: 100 },
+      { sourceId: 'okx', factId: `m${index}-b`, revision: 1, value: 105 },
+    ],
+    spreadPct: 5, divergent: true,
+  }))
+  const manyReport = { ...divergentReport, compared: 11, divergentCount: 11, groups: manyGroups }
+  const translationsM = []
+  const rpcM = {
+    async call(channel, method) {
+      if (method === 'overview') return { ok: true, value: { status: { sources: [] } } }
+      if (method === 'query') return { ok: true, value: mkResult(['binance', 'okx'], marketFacts) }
+      if (method === 'reconcile') return { ok: true, value: manyReport }
+      return { ok: false, error: { code: 'unknown', message: 'unknown' } }
+    },
+  }
+  let mTree
+  await act(async () => {
+    mTree = create(React.createElement(module.DataBrowse, {
+      rpc: rpcM,
+      t: (key, params) => { translationsM.push([key, params]); return key },
+    }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const mText = JSON.stringify(mTree.toJSON())
+  assert.ok(mText.includes('browse.reconcile.more'), '分歧超过展示上限时必须说明还有多少条未展示')
+  const moreParams = translationsM.find(([key]) => key === 'browse.reconcile.more')?.[1]
+  assert.equal(moreParams?.n, 3, '未展示条数应等于分歧总数减卡片上限（11-8=3）')
+  const manyParams = translationsM.find(([key]) => key === 'browse.reconcile.divergent')?.[1]
+  assert.equal(manyParams?.n, 11, '头部计数必须是全量分歧数，不能被展示上限带偏')
+  console.log('PASS 跨源对账：展示上限有明确提示，头部计数仍是全量')
+  await act(async () => { mTree.unmount() })
 }
 
 await act(async () => { tree.unmount(); configTree.unmount() })
