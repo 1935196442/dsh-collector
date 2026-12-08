@@ -47,6 +47,8 @@ export interface CollectorConfig {
   /** HTTP 代理；境外来源在境内必须靠它。 */
   proxyUrl?: VolatileLike<string>
   archiveRetentionByCategory?: VolatileLike<Partial<Record<Category, number>>>
+  /** 凭据服务未命中时，是否允许回退读取 DSH_COLLECTOR_<ref> 环境变量；默认关闭。 */
+  allowEnvFallback?: VolatileLike<boolean>
   dataDir?: string
   sources: VolatileLike<SourceConfig[]>
 }
@@ -73,6 +75,8 @@ export const Config = z.object({
   // 留空表示直连；只在配置里出现，不读环境变量里的 HTTP_PROXY —— 宿主进程的代理
   // 往往是内部 RPC 通道，拿去访问公网只会 502，反而把「不通」伪装成「通」。
   proxyUrl: z.string().description('代理地址，如 http://127.0.0.1:7890（HTTP）或 socks5://127.0.0.1:7891（SOCKS5）；留空直连').default('').volatile(),
+  // 环境变量回退默认关闭：开启后凭据服务未命中才读 DSH_COLLECTOR_<ref>，且只认带前缀的名字。
+  allowEnvFallback: z.boolean().default(false).description('凭据服务未命中时，回退读取 DSH_COLLECTOR_<ref> 环境变量').volatile(),
   archiveRetentionByCategory: z.object({
     market: retention(),
     news: retention(),
@@ -231,6 +235,13 @@ export function apply(ctx: Context, config: CollectorConfig): void {
   // 凭据服务不一定存在，也可能未被 inject；用 ctx.get 读取，避免触发 cordis 的 inject 校验。
   const credentialsOf = (): CredentialsLike | undefined => serviceOf<CredentialsLike>(ctx, 'credentials')
 
+  /**
+   * 环境变量回退前缀。早先是 `process.env[ref]` —— ref 来自配置，等于允许配置作者
+   * 读取宿主进程的任意环境变量（包括别的插件的密钥）。改成前缀白名单后，
+   * ref 必须写成 `DSH_COLLECTOR_XXX` 才能命中，且回退本身要在配置里显式开启。
+   */
+  const ENV_PREFIX = 'DSH_COLLECTOR_'
+
   const resolveSecret = async (ref: string): Promise<string | undefined> => {
     try {
       const credentials = credentialsOf()
@@ -241,21 +252,35 @@ export function apply(ctx: Context, config: CollectorConfig): void {
     } catch (error) {
       logger.warn(`[collector] 凭据 ${ref} 解析失败：${errorMessage(error)}`)
     }
-    return process.env[ref]
+    // 回退只在配置显式开启时生效，且只读带前缀的变量名。
+    const allowFallback = read(config.allowEnvFallback as VolatileLike<boolean>, false)
+    if (!allowFallback) return undefined
+    return process.env[`${ENV_PREFIX}${ref}`]
   }
 
   const describeSecret = async (ref: string): Promise<CredentialStatus> => {
+    let serviceStatus: CredentialStatus | undefined
     try {
       const credentials = credentialsOf()
-      if (credentials?.describe) return await credentials.describe(ref)
       if (credentials) {
-        const hit = await credentials.resolve(ref)
-        return { configured: Boolean(hit?.value) }
+        if (credentials.describe) serviceStatus = await credentials.describe(ref)
+        else {
+          const hit = await credentials.resolve(ref)
+          serviceStatus = { configured: Boolean(hit?.value) }
+        }
       }
     } catch {
-      // 凭据服务不可用时只报告“未确认”，不阻断采集配置页。
+      // 凭据服务抛错：落到 env 回退判断，不阻断配置页。
     }
-    return { configured: Boolean(process.env[ref]) }
+
+    // 服务明确给出已配置 → 原样保留 describe 返回的 source / writable 等字段。
+    if (serviceStatus?.configured) return serviceStatus
+
+    // 服务未给出值（describe 说 false / resolve 未命中 / 服务抛错）→ 继续走 env 回退，
+    // 与 resolveSecret 口径一致；回退关闭时仍为 configured=false，不改动 source/writable。
+    const allowFallback = read(config.allowEnvFallback as VolatileLike<boolean>, false)
+    const envConfigured = allowFallback && Boolean(process.env[`${ENV_PREFIX}${ref}`])
+    return { ...(serviceStatus ?? {}), configured: envConfigured }
   }
 
   // ---- 来源开关写通道（settings 服务的 volatile mutate） ----------------------

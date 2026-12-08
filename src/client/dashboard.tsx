@@ -36,6 +36,8 @@ interface SourceStatus {
   blocked?: 'network' | 'auth' | 'config'
   blockedDetail?: string
   probeAt?: string
+  /** 最近一次成功采集的数据缺口：来源可能健康但不完整。 */
+  incomplete?: { reason: string; at: string }
 }
 
 interface StatusReport {
@@ -72,6 +74,7 @@ interface SourceExecutionView {
   status: string
   counts: { written: number; rejected: number; parsed: number }
   error?: { code: string; message: string }
+  incomplete?: { reason: string }
 }
 
 interface ExecutionRecord {
@@ -490,7 +493,18 @@ export function CollectorDashboard(props: DashboardProps) {
                     onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setExpanded(isOpen ? null : source.sourceId) }}
                   >
                     <div className="dcx-cell">
-                      <span className="dcx-name">{source.label}</span>
+                      <span className="dcx-name-row">
+                        <span className="dcx-name">{source.label}</span>
+                        {/* 数据不完整与健康状态正交：来源可以健康地采到「不全」的数据，所以用独立黄色徽标。 */}
+                        {source.incomplete && (
+                          <span
+                            className="dcx-badge dcx-warn"
+                            title={source.incomplete.reason}
+                          >
+                            {t('incomplete.badge')}
+                          </span>
+                        )}
+                      </span>
                       <span className="dcx-mono">{source.sourceId}</span>
                     </div>
                     <div className="dcx-cell">
@@ -567,6 +581,15 @@ export function CollectorDashboard(props: DashboardProps) {
                               ? t('detail.probeCached', { t: fmtTime(source.probeAt) })
                               : t('detail.probeNone')}
                         </dd>
+                        {source.incomplete && (
+                          <>
+                            <dt>{t('detail.incomplete')}</dt>
+                            <dd className="dcx-incomplete-reason">
+                              {source.incomplete.reason}
+                              <span className="dcx-mono"> · {fmtTime(source.incomplete.at)}</span>
+                            </dd>
+                          </>
+                        )}
                         {archive && (
                           <>
                             <dt>{t('detail.archive')}</dt>
@@ -674,6 +697,12 @@ export function CollectorDashboard(props: DashboardProps) {
                           {(exec.errors ?? []).length > 0 && (
                             <span className="dcx-hintline dcx-hintline-bad">{exec.errors?.[0]?.message}</span>
                           )}
+                          {/* 数据不齐不是错误：这次采成功了，只是窗口没覆盖全，所以单列一行黄色提示。 */}
+                          {(exec.sources ?? []).filter(item => item.incomplete).map(item => (
+                            <span className="dcx-hintline" key={`${exec.execId}-${item.sourceId}-inc`}>
+                              {item.sourceId}：{item.incomplete?.reason}
+                            </span>
+                          ))}
                         </div>
                       ))}
                     </div>
@@ -833,6 +862,10 @@ export const DASHBOARD_CSS = `
 .dcx-open .dcx-srow-body { background: var(--dcx-soft); }
 .dcx-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dcx-name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 名称与「数据不完整」徽标同行：徽标要紧跟来源名，扫一眼就知道哪条需求关注。 */
+.dcx-name-row { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.dcx-name-row .dcx-badge { flex: none; padding: 0 6px; font-size: 10px; }
+.dcx-incomplete-reason { color: var(--dcx-warn); }
 .dcx-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; opacity: .58; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dcx-mono.dcx-strong { opacity: .8; }
 .dcx-wrap { white-space: normal; overflow-wrap: anywhere; }

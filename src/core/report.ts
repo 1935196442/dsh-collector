@@ -45,6 +45,13 @@ export interface SourceStatus {
   blockedDetail?: string
   /** 探测结果的时间；界面据此说明「这条判断是什么时候得出的」。 */
   probeAt?: string
+  /**
+   * 最近一次成功采集的数据缺口。
+   *
+   * 来源可以是 health === 'ok' 同时带 incomplete：采到的东西都是真的，只是窗口内本该更多。
+   * 界面用黄色徽标单独表达，不与红/绿健康状态混为一谈。
+   */
+  incomplete?: { reason: string; at: string }
 }
 
 /**

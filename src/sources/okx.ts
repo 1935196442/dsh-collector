@@ -7,11 +7,13 @@ import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
 import type { FetchContext, ParseContext, RawFetch, SourceAdapter, OkxSource } from './types.ts'
-import { USER_AGENT, clampLimit, inWindow, isoFromMs, toNumber } from './shared.ts'
+import { USER_AGENT, inWindow, isoFromMs, toNumber } from './shared.ts'
 
 const ENDPOINT = 'https://www.okx.com/api/v5/market/candles'
-const MAX_LIMIT = 500
-const DEFAULT_LIMIT = 100
+/** OKX candles 单页上限 100 根。 */
+const PAGE_LIMIT = 100
+/** 最多翻 40 页：4000 根。 */
+const MAX_PAGES = 40
 const DEFAULT_MIN_INTERVAL_MS = 1000
 
 const BAR_MS: Record<string, number> = {
@@ -31,29 +33,68 @@ export function createOkxAdapter(source: OkxSource): SourceAdapter {
       if (context.signal.aborted) throw new Error('任务已取消')
       const instId = source.symbol ?? 'BTC-USDT'
       const bar = source.interval ?? '1H'
-      const params = new URLSearchParams({
-        instId,
-        bar,
-        after: String(context.to.getTime()),
-        before: String(context.from.getTime()),
-        limit: String(clampLimit(undefined, DEFAULT_LIMIT, MAX_LIMIT)),
-      })
-      const url = `${ENDPOINT}?${params.toString()}`
-      const response = await fetchText(url, {
-        timeoutMs: context.timeoutMs,
-        retryLimit: context.retryLimit,
-        maxBodyBytes: context.maxBodyBytes,
-        headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
-        signal: context.signal,
-        minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
-        proxyUrl: context.proxyUrl,
-      })
+      const fromMs = context.from.getTime()
+      let cursor = context.to.getTime()
+      const rowsByTs = new Map<string, unknown[]>()
+      let truncated = false
+      let httpStatus: number | undefined
+      let contentType: string | undefined
+      let firstUrl = ''
+
+      // 从窗口右端往左翻：上一页最早那根的 ts 作为下一页的 after 游标。
+      // after/before 方向依据 OKX 官方文档语义（after 返回早于该时间戳的更旧数据），
+      // 未用真实网络实测确认；上线前应跑 scripts/live-check.mjs 复核两页边界有无重复/漏根。
+      for (let page = 0; page < MAX_PAGES; page += 1) {
+        const params = new URLSearchParams({
+          instId,
+          bar,
+          after: String(cursor),
+          before: String(fromMs),
+          limit: String(PAGE_LIMIT),
+        })
+        const url = `${ENDPOINT}?${params.toString()}`
+        if (page === 0) firstUrl = url
+        const response = await fetchText(url, {
+          timeoutMs: context.timeoutMs,
+          retryLimit: context.retryLimit,
+          maxBodyBytes: context.maxBodyBytes,
+          headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
+          signal: context.signal,
+          minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+          proxyUrl: context.proxyUrl,
+        })
+        httpStatus = response.status
+        contentType = response.headers['content-type']
+        let payload: { data?: unknown[][] }
+        try {
+          payload = JSON.parse(response.body.toString('utf8')) as { data?: unknown[][] }
+        } catch (error) {
+          throw new Error(`OKX 响应不是合法 JSON：${errorMessage(error)}`)
+        }
+        const rows = Array.isArray(payload.data) ? payload.data : []
+        if (rows.length === 0) break
+        for (const row of rows) {
+          const ts = String((row as unknown[])[0] ?? '')
+          if (ts) rowsByTs.set(ts, row as unknown[])
+        }
+        const oldest = toNumber((rows[rows.length - 1] as unknown[])?.[0]) // 倒序，末项即最早
+        if (!Number.isFinite(oldest) || oldest <= fromMs) break
+        if (rows.length < PAGE_LIMIT) break
+        cursor = oldest
+        if (page === MAX_PAGES - 1) truncated = true
+      }
+
+      // 合并后仍保持倒序输出，与单页时 parse 看到的形状一致（parse 内部自己会排序）。
+      const merged = [...rowsByTs.values()].sort((a, b) => toNumber(b[0]) - toNumber(a[0]))
+      const body = Buffer.from(JSON.stringify({ code: '0', msg: '', data: merged }), 'utf8')
       return {
-        request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
-        httpStatus: response.status,
-        contentType: response.headers['content-type'],
-        body: response.body,
+        request: { method: 'GET', url: redactUrl(firstUrl), params: { from: context.from.toISOString(), to: context.to.toISOString(), pages: rowsByTs.size > 0 ? Math.ceil(rowsByTs.size / PAGE_LIMIT) : 0 } },
+        httpStatus,
+        contentType,
+        body,
         fetchedAt: new Date().toISOString(),
+        complete: !truncated,
+        ...(truncated ? { incompleteReason: `已取 ${MAX_PAGES} 页（${MAX_PAGES * PAGE_LIMIT} 根）仍未覆盖整个窗口，请缩短回补天数或改用更大周期` } : {}),
       }
     },
     parse(body: Buffer, context: ParseContext): CandidateFact[] {

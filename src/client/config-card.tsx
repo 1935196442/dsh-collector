@@ -5,6 +5,11 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { getTranslate, type Translate } from './locales.ts'
+// limits.ts 是纯常量模块（不引 cordis/schemastery），是 client 端唯一允许运行时引用的 core 模块。
+import {
+  DATA_SIZE_WARN_BYTES_MAX, MAX_BODY_BYTES_MAX, MAX_BODY_BYTES_MIN,
+  RETENTION_DAYS_MAX, RETENTION_DAYS_MIN,
+} from '../core/limits.ts'
 
 interface ConfigPageForm {
   readonly state: {
@@ -24,14 +29,44 @@ export interface ConfigCardProps {
   t?: Translate
 }
 
+const MIB = 1024 * 1024
+
 const NUMBER_FIELDS: { key: string; min: number; max: number; step: number; field: string; hint?: string }[] = [
   { key: 'intervalMinutes', min: 0, max: 1440, step: 1, field: 'field.interval', hint: 'field.interval.hint' },
   { key: 'defaultTimeoutMs', min: 1000, max: 120000, step: 500, field: 'field.timeout' },
   { key: 'maxConcurrency', min: 1, max: 8, step: 1, field: 'field.concurrency' },
   { key: 'retryLimit', min: 0, max: 5, step: 1, field: 'field.retry' },
   { key: 'maxBackfillDays', min: 1, max: 365, step: 1, field: 'field.backfill' },
-  { key: 'archiveRetentionDays', min: 1, max: 3650, step: 1, field: 'field.retention' },
+  { key: 'archiveRetentionDays', min: RETENTION_DAYS_MIN, max: RETENTION_DAYS_MAX, step: 1, field: 'field.retention' },
+  { key: 'execRetentionDays', min: RETENTION_DAYS_MIN, max: RETENTION_DAYS_MAX, step: 1, field: 'field.execRetention', hint: 'field.execRetention.hint' },
 ]
+
+/** 以 MiB 为单位编辑的字节字段：草稿存 MiB，提交时 × MIB，读取时 ÷ MIB。 */
+const MIB_FIELDS: { key: 'dataSizeWarnBytes' | 'maxBodyBytes'; min: number; max: number; step: number; field: string; hint?: string }[] = [
+  { key: 'dataSizeWarnBytes', min: 0, max: Math.round(DATA_SIZE_WARN_BYTES_MAX / MIB), step: 1, field: 'field.dataSizeWarn', hint: 'field.dataSizeWarn.hint' },
+  { key: 'maxBodyBytes', min: Math.round(MAX_BODY_BYTES_MIN / MIB), max: Math.round(MAX_BODY_BYTES_MAX / MIB), step: 1, field: 'field.maxBody' },
+]
+
+const CATEGORIES = ['market', 'news', 'macro', 'holdings', 'derivatives'] as const
+
+/**
+ * 代理地址的前端格式预检。真正的校验以 Host schema 为准；这里只给格式与协议白名单提示。
+ * https 不在白名单内（见 F5），填了要明确提示改用 HTTP CONNECT 端口。
+ * 返回 undefined 表示合法；返回文案 i18n key 表示错误。
+ */
+function proxyFormatError(value: unknown): string | undefined {
+  const text = String(value ?? '').trim()
+  if (text === '') return undefined // 留空 = 直连，合法
+  let parsed: URL
+  try {
+    parsed = new URL(/^[a-z0-9+.-]+:\/\//i.test(text) ? text : `http://${text}`)
+  } catch {
+    return 'proxy.invalid'
+  }
+  if (parsed.protocol === 'https:') return 'proxy.httpsUnsupported'
+  if (!['http:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) return 'proxy.protocolUnsupported'
+  return undefined
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {}
@@ -54,6 +89,17 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value ?? null)) as T
 }
 
+/** 草稿里的 MiB 字段以 MiB 展示；把后端字节值换算成 MiB，非法值留空。 */
+function displayDraft(source: Record<string, unknown>): Record<string, unknown> {
+  const draft = clone(source)
+  for (const { key } of MIB_FIELDS) {
+    const raw = source[key]
+    const bytes = Number(raw)
+    draft[key] = raw === undefined || raw === null || raw === '' || !Number.isFinite(bytes) ? '' : Math.round(bytes / MIB)
+  }
+  return draft
+}
+
 export function ConfigCard(props: ConfigCardProps) {
   const t = props.t ?? getTranslate()
   const form = props.form
@@ -61,14 +107,14 @@ export function ConfigCard(props: ConfigCardProps) {
   const ready = snapshot?.status === 'ready'
   const values = asRecord(snapshot?.value)
 
-  const [draft, setDraft] = useState<Record<string, unknown>>(() => clone(values))
-  const [baseline, setBaseline] = useState<Record<string, unknown>>(() => clone(values))
+  const [draft, setDraft] = useState<Record<string, unknown>>(() => displayDraft(values))
+  const [baseline, setBaseline] = useState<Record<string, unknown>>(() => displayDraft(values))
   const [message, setMessage] = useState<{ kind: 'ok' | 'error' | 'hint'; text: string } | null>(null)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     if (!ready) return
-    const next = clone(values)
+    const next = displayDraft(values)
     setDraft(next)
     setBaseline(next)
     setMessage(null)
@@ -76,10 +122,16 @@ export function ConfigCard(props: ConfigCardProps) {
 
   const sources = useMemo(() => asSources(draft.sources), [draft.sources])
 
-  const invalid = NUMBER_FIELDS.some(({ key, min, max }) => {
+  const proxyError = proxyFormatError(draft.proxyUrl)
+  const numberInvalid = NUMBER_FIELDS.some(({ key, min, max }) => {
     const value = Number(draft[key])
     return !Number.isFinite(value) || value < min || value > max
   })
+  const mibInvalid = MIB_FIELDS.some(({ key, min, max }) => {
+    const value = Number(draft[key])
+    return !Number.isFinite(value) || value < min || value > max
+  })
+  const invalid = proxyError !== undefined || numberInvalid || mibInvalid
 
   if (props.view === 'summary') {
     const enabled = draft.enabled === true
@@ -99,6 +151,22 @@ export function ConfigCard(props: ConfigCardProps) {
     if (draft.enabled !== baseline.enabled) ops.push({ op: 'set', path: ['enabled'], value: draft.enabled === true })
     for (const { key } of NUMBER_FIELDS) {
       if (draft[key] !== baseline[key]) ops.push({ op: 'set', path: [key], value: Number(draft[key]) })
+    }
+    const beforeProxy = String(baseline.proxyUrl ?? '').trim()
+    const nextProxy = String(draft.proxyUrl ?? '').trim()
+    if (nextProxy !== beforeProxy) ops.push({ op: 'set', path: ['proxyUrl'], value: nextProxy })
+    for (const { key } of MIB_FIELDS) {
+      // baseline 与 draft 都是 MiB 草稿值；比较前两边都换算成字节，避免单位错位恒为不等。
+      const before = Number(baseline[key]) * MIB
+      const next = Number(draft[key]) * MIB
+      if (next !== before) ops.push({ op: 'set', path: [key], value: next })
+    }
+    const beforeRetention = asRecord(baseline.archiveRetentionByCategory)
+    for (const category of CATEGORIES) {
+      const next = Number(asRecord(draft.archiveRetentionByCategory)[category])
+      if (Number.isFinite(next) && next !== Number(beforeRetention[category])) {
+        ops.push({ op: 'set', path: ['archiveRetentionByCategory', category], value: next })
+      }
     }
     const beforeSources = asSources(baseline.sources)
     sources.forEach((source, index) => {
@@ -160,6 +228,72 @@ export function ConfigCard(props: ConfigCardProps) {
               value={String(draft[key] ?? '')}
               disabled={!snapshot?.writable || saving}
               onChange={(event) => setDraft({ ...draft, [key]: event.target.value === '' ? '' : Number(event.target.value) })}
+            />
+          </div>
+        ))}
+
+        {MIB_FIELDS.map(({ key, min, max, step, field, hint }) => (
+          <div className="dc-row" key={key}>
+            <div className="dc-text">
+              <label className="dc-label" htmlFor={`dc-${key}`}>{t(field)}</label>
+              {hint && <p className="dc-hint">{t(hint)}</p>}
+            </div>
+            <input
+              id={`dc-${key}`}
+              className="dc-input"
+              type="number"
+              min={min}
+              step={step}
+              {...(key === 'maxBodyBytes' ? { max } : {})}
+              value={String(draft[key] ?? '')}
+              disabled={!snapshot?.writable || saving}
+              onChange={(event) => setDraft({ ...draft, [key]: event.target.value === '' ? '' : Number(event.target.value) })}
+            />
+          </div>
+        ))}
+      </section>
+
+      <section className="dc-section">
+        <h4 className="dc-heading">{t('section.network')}</h4>
+        <div className="dc-row">
+          <div className="dc-text">
+            <label className="dc-label" htmlFor="dc-proxyUrl">{t('field.proxy')}</label>
+            <p className="dc-hint">{t('field.proxy.hint')}</p>
+            {proxyError && <p className="dc-hint dc-hint-bad">{t(proxyError)}</p>}
+          </div>
+          <input
+            id="dc-proxyUrl"
+            className={`dc-input dc-input-wide${proxyError ? ' dc-input-bad' : ''}`}
+            type="text"
+            inputMode="url"
+            placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
+            value={String(draft.proxyUrl ?? '')}
+            disabled={!snapshot?.writable || saving}
+            onChange={(event) => setDraft({ ...draft, proxyUrl: event.target.value })}
+          />
+        </div>
+      </section>
+
+      <section className="dc-section">
+        <h4 className="dc-heading">{t('section.retentionByCategory')}</h4>
+        {CATEGORIES.map((category) => (
+          <div className="dc-row" key={category}>
+            <div className="dc-text">
+              <label className="dc-label" htmlFor={`dc-retention-${category}`}>{t(`browse.category.${category}`)}</label>
+            </div>
+            <input
+              id={`dc-retention-${category}`}
+              className="dc-input"
+              type="number"
+              min={RETENTION_DAYS_MIN}
+              max={RETENTION_DAYS_MAX}
+              step={1}
+              value={String(asRecord(draft.archiveRetentionByCategory)[category] ?? '')}
+              disabled={!snapshot?.writable || saving}
+              onChange={(event) => {
+                const next = { ...asRecord(draft.archiveRetentionByCategory), [category]: event.target.value === '' ? '' : Number(event.target.value) }
+                setDraft({ ...draft, archiveRetentionByCategory: next })
+              }}
             />
           </div>
         ))}
@@ -255,4 +389,11 @@ export const CONFIG_CSS = `
 .dc-note-ok { background: rgba(64,160,96,.14); }
 .dc-note-error { background: rgba(220,80,80,.14); }
 .dc-note-hint { background: rgba(128,128,128,.12); }
+.dc-input-wide { width: 280px; }
+.dc-input-bad { border-color: #e05b5b; }
+.dc-hint-bad { color: #e05b5b; }
+@media (max-width: 640px) {
+  .dc-row { flex-direction: column; align-items: stretch; }
+  .dc-input-wide { width: 100%; }
+}
 `

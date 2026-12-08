@@ -189,6 +189,8 @@ async function closeServer(server: net.Server | ReturnType<typeof createHttpServ
   })
   const connectCount = { n: 0 }
   const socks = createSocks5Server({ connectCount })
+  // 仅本用例内临时关闭 TLS 校验，用于自签证书的本地代理桩；
+  // 写在 try/finally 里确保恢复，不进入插件运行时。
   const oldReject = process.env.NODE_TLS_REJECT_UNAUTHORIZED
   process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
   try {

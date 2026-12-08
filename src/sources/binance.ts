@@ -7,11 +7,14 @@ import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
 import type { FetchContext, ParseContext, RawFetch, SourceAdapter, BinanceSource } from './types.ts'
-import { USER_AGENT, clampLimit, inWindow, isoFromMs, toNumber } from './shared.ts'
+import { USER_AGENT, inWindow, isoFromMs, toNumber } from './shared.ts'
+import { extractJsonArray, mergeJsonArrays } from './paging.ts'
 
 const ENDPOINT = 'https://api.binance.com/api/v3/klines'
-const MAX_LIMIT = 500
-const DEFAULT_LIMIT = 100
+/** Binance 单次实际上限 1000 根。 */
+const PAGE_LIMIT = 1000
+/** 最多翻 20 页：2 万根，覆盖 1h × 365 天足够。 */
+const MAX_PAGES = 20
 const DEFAULT_MIN_INTERVAL_MS = 1000
 
 /** 从交易对后缀推断计价币，如 BTCUSDT → USDT。 */
@@ -31,29 +34,55 @@ export function createBinanceAdapter(source: BinanceSource): SourceAdapter {
       if (context.signal.aborted) throw new Error('任务已取消')
       const symbol = (source.symbol ?? 'BTCUSDT').toUpperCase()
       const interval = source.interval ?? '1h'
-      const params = new URLSearchParams({
-        symbol,
-        interval,
-        startTime: String(context.from.getTime()),
-        endTime: String(context.to.getTime()),
-        limit: String(clampLimit(undefined, DEFAULT_LIMIT, MAX_LIMIT)),
-      })
-      const url = `${ENDPOINT}?${params.toString()}`
-      const response = await fetchText(url, {
-        timeoutMs: context.timeoutMs,
-        retryLimit: context.retryLimit,
-        maxBodyBytes: context.maxBodyBytes,
-        headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
-        signal: context.signal,
-        minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
-        proxyUrl: context.proxyUrl,
-      })
+      const toMs = context.to.getTime()
+      let cursor = context.from.getTime()
+      const pages: Buffer[] = []
+      let truncated = false
+      let httpStatus: number | undefined
+      let contentType: string | undefined
+      let firstUrl = ''
+
+      for (let page = 0; ; page += 1) {
+        if (page >= MAX_PAGES) { truncated = true; break }
+        const params = new URLSearchParams({
+          symbol,
+          interval,
+          startTime: String(cursor),
+          endTime: String(toMs),
+          limit: String(PAGE_LIMIT),
+        })
+        const url = `${ENDPOINT}?${params.toString()}`
+        if (page === 0) firstUrl = url
+        const response = await fetchText(url, {
+          timeoutMs: context.timeoutMs,
+          retryLimit: context.retryLimit,
+          maxBodyBytes: context.maxBodyBytes,
+          headers: { 'user-agent': USER_AGENT, accept: 'application/json' },
+          signal: context.signal,
+          minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+          proxyUrl: context.proxyUrl,
+        })
+        httpStatus = response.status
+        contentType = response.headers['content-type']
+        const rows = extractJsonArray(response.body, 'Binance')
+        pages.push(response.body)
+        if (rows.length === 0) break
+        const last = rows[rows.length - 1] as unknown[]
+        const lastClose = toNumber(last?.[6])
+        if (!Number.isFinite(lastClose)) break
+        cursor = lastClose + 1 // 下一根从上一根收盘后 1ms 开始
+        if (cursor > toMs) break
+        if (rows.length < PAGE_LIMIT) break // 不满一页 = 已到末尾
+      }
+
       return {
-        request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
-        httpStatus: response.status,
-        contentType: response.headers['content-type'],
-        body: response.body,
+        request: { method: 'GET', url: redactUrl(firstUrl), params: { from: context.from.toISOString(), to: context.to.toISOString(), pages: pages.length } },
+        httpStatus,
+        contentType,
+        body: mergeJsonArrays(pages),
         fetchedAt: new Date().toISOString(),
+        complete: !truncated,
+        ...(truncated ? { incompleteReason: `已取 ${MAX_PAGES} 页（${MAX_PAGES * PAGE_LIMIT} 根）仍未覆盖整个窗口，请缩短回补天数或改用更大周期` } : {}),
       }
     },
     parse(body: Buffer, context: ParseContext): CandidateFact[] {

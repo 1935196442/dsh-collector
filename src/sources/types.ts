@@ -141,6 +141,16 @@ export interface RawFetch {
   contentType?: string
   body: Buffer
   fetchedAt: string
+  /**
+   * 本次抓取是否覆盖了整个请求窗口。
+   *
+   * 缺省（undefined）按 true 处理：老适配器没有这个字段，不能因此把它们全判成不完整。
+   * 只有当适配器**明确知道**数据不齐时才置 false，例如：
+   * 分页翻到上限、接口条数上限截断了窗口、时间切片数超限。
+   */
+  complete?: boolean
+  /** complete === false 时的原因，直接展示给用户，必须是人话。 */
+  incompleteReason?: string
 }
 
 export interface SourceAdapter {

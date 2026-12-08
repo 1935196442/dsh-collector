@@ -60,6 +60,9 @@ const overview = {
         latestObservedAt: '2026-11-28T06:00:00.000Z',
         latestAgeMinutes: 42,
         gapHint: undefined,
+        // 健康但数据不完整：来源本身没毛病，只是本次窗口没覆盖全。
+        // 界面必须用独立徽标表达，不能让它看起来像「采集失败」。
+        incomplete: { reason: '分页触顶：窗口内可能还有数据', at: '2026-11-28T06:05:00.000Z' },
       },
       {
         // 境外来源：网络根本到不了。面板必须说「网络不通」，不能只说「失败」。
@@ -192,6 +195,10 @@ assert.ok(text.includes('toggle.disable'), '已启用来源行应显示「停用
 assert.ok(!text.includes('dcx-kpi'), 'KPI 四宫格不应再占据首屏')
 assert.equal(calls[0][0], '/collector')
 assert.equal(calls[0][1], 'overview')
+// 数据不完整：健康来源也要显形，且不能伪装成失败（health 仍是 ok，无 blocked）。
+assert.ok(text.includes('incomplete.badge'), '健康但数据不完整的来源应显示「数据不完整」徽标')
+assert.ok(text.includes('dcx-warn'), '数据不完整用黄色警告配色，不与红/绿健康状态混用')
+assert.ok(text.includes('demo-market'), '不完整来源必须仍在来源表里，不能因缺口被隐藏')
 console.log('PASS 采集台渲染：连接结论、来源清单、阻断与失败分栏')
 
 // ---- T1：点未启用来源的开关，RPC 应收到 toggleSource { sourceId, enabled } ----
@@ -218,6 +225,10 @@ await act(async () => {
   rowBody.props.onClick()
   await new Promise(resolve => setTimeout(resolve, 0))
 })
+// 展开后必须能看到缺口的具体原因，而不只是一个徽标。
+const expandedText = JSON.stringify(tree.toJSON())
+assert.ok(expandedText.includes('detail.incomplete'), '展开详情应出现「数据缺口」字段')
+assert.ok(expandedText.includes('分页触顶'), '详情应显示缺口的具体原因，而不只是徽标')
 const drillBtn = findButton(tree.root, 'detail.browse')
 assert.ok(drillBtn, '展开区应存在「看这批数据」按钮')
 await act(async () => {
@@ -459,6 +470,228 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
 
   queryResult.source = 'index'
   console.log('PASS 数据浏览：索引退化时有可见提示，走索引时不打扰')
+}
+
+// ---- F3：配置页补齐代理、MiB 上限、按类别保留 --------------------------------
+
+{
+  const savedOps = []
+  const formF3 = {
+    state: {
+      status: 'ready',
+      value: {
+        enabled: true,
+        intervalMinutes: 30,
+        defaultTimeoutMs: 10000,
+        maxConcurrency: 2,
+        retryLimit: 2,
+        maxBackfillDays: 7,
+        archiveRetentionDays: 90,
+        execRetentionDays: 30,
+        maxBodyBytes: 10 * 1024 * 1024,
+        dataSizeWarnBytes: 0,
+        archiveRetentionByCategory: { market: 90, news: 90, macro: 90, holdings: 90, derivatives: 90 },
+        sources: [],
+      },
+      base: {},
+      user: {},
+      revision: 3,
+      writable: true,
+    },
+    async mutate(ops) { savedOps.push(...ops); return true },
+  }
+
+  let f3Tree
+  await act(async () => {
+    f3Tree = create(React.createElement(module.ConfigCard, { view: 'page', form: formF3, t: key => key }))
+  })
+
+  const proxyInput = () => f3Tree.root.findAllByType('input').find(inst => inst.props.id === 'dc-proxyUrl')
+  assert.ok(proxyInput(), 'F3：应渲染唯一的代理地址输入框 #dc-proxyUrl')
+  assert.equal(f3Tree.root.findAllByType('input').filter(inst => inst.props.id === 'dc-proxyUrl').length, 1)
+
+  const saveBtn = () => findButton(f3Tree.root, 'action.save')
+
+  // ① https 代理：必须报“不支持”，且保存按钮禁用。
+  await act(async () => {
+    proxyInput().props.onChange({ target: { value: 'https://127.0.0.1:7890' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  let f3Text = JSON.stringify(f3Tree.toJSON())
+  assert.ok(f3Text.includes('proxy.httpsUnsupported'), 'F3：https 代理必须提示不支持')
+  assert.equal(saveBtn().props.disabled, true, 'F3：代理格式非法时保存按钮必须禁用')
+
+  // ② 无 scheme 的 host:port 按 http 处理，合法可存。
+  await act(async () => {
+    proxyInput().props.onChange({ target: { value: '127.0.0.1:7890' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  f3Text = JSON.stringify(f3Tree.toJSON())
+  assert.ok(!f3Text.includes('proxy.httpsUnsupported'), 'F3：无 scheme 的 host:port 不应报 https 错误')
+  assert.equal(saveBtn().props.disabled, false, 'F3：合法代理地址下保存按钮应可用')
+
+  // ③ MiB 字段：草稿以 MiB 编辑，提交时换算回字节。
+  const bodyInput = f3Tree.root.findAllByType('input').find(inst => inst.props.id === 'dc-maxBodyBytes')
+  assert.ok(bodyInput, 'F3：应渲染单响应上限输入框 #dc-maxBodyBytes')
+  await act(async () => {
+    bodyInput.props.onChange({ target: { value: '20' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await act(async () => {
+    saveBtn().props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const bodyOp = savedOps.find(op => op.path.join('.') === 'maxBodyBytes')
+  assert.ok(bodyOp, 'F3：保存应提交 maxBodyBytes 变更')
+  assert.equal(bodyOp.value, 20 * 1024 * 1024, 'F3：MiB 编辑值提交时必须 ×1024×1024 换算成字节')
+
+  // ④ 按类别保留：五个类别各一个数字框。
+  for (const category of ['market', 'news', 'macro', 'holdings', 'derivatives']) {
+    assert.ok(
+      f3Tree.root.findAllByType('input').some(inst => inst.props.id === `dc-retention-${category}`),
+      `F3：应渲染 ${category} 类别的保留期输入框`,
+    )
+  }
+  console.log('PASS F3：代理格式预检、MiB 字节换算、按类别保留输入框')
+  await act(async () => { f3Tree.unmount() })
+}
+
+// ⑤ 只改非 MiB 字段：保存不得带出任何 MiB 字段的 set op（单位错位会把每条 MiB 都推成变更）。
+{
+  const savedOps = []
+  const formNoMiB = {
+    state: {
+      status: 'ready',
+      value: {
+        enabled: true, intervalMinutes: 30, defaultTimeoutMs: 10000, maxConcurrency: 2,
+        retryLimit: 2, maxBackfillDays: 7, archiveRetentionDays: 90, execRetentionDays: 30,
+        maxBodyBytes: 10 * 1024 * 1024, dataSizeWarnBytes: 0,
+        archiveRetentionByCategory: { market: 90, news: 90, macro: 90, holdings: 90, derivatives: 90 },
+        sources: [],
+      },
+      base: {}, user: {}, revision: 3, writable: true,
+    },
+    async mutate(ops) { savedOps.push(...ops); return true },
+  }
+  let treeNoMiB
+  await act(async () => {
+    treeNoMiB = create(React.createElement(module.ConfigCard, { view: 'page', form: formNoMiB, t: key => key }))
+  })
+  const execInput = treeNoMiB.root.findAllByType('input').find(inst => inst.props.id === 'dc-execRetentionDays')
+  await act(async () => {
+    execInput.props.onChange({ target: { value: '31' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await act(async () => {
+    findButton(treeNoMiB.root, 'action.save').props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const mibOps = savedOps.filter(op => op.path.join('.') === 'maxBodyBytes' || op.path.join('.') === 'dataSizeWarnBytes')
+  assert.equal(mibOps.length, 0, '只改保留期时不应提交 MiB 字段变更')
+  console.log('PASS F3：非 MiB 字段保存不产生 MiB set op')
+  await act(async () => { treeNoMiB.unmount() })
+}
+
+// ⑥ 取整漂移：2.5 MiB（2621440 字节）草稿显示为 3 MiB，只改别的字段不得把它静默改写回 3 MiB。
+{
+  const savedOps = []
+  const formRound = {
+    state: {
+      status: 'ready',
+      value: {
+        enabled: true, intervalMinutes: 30, defaultTimeoutMs: 10000, maxConcurrency: 2,
+        retryLimit: 2, maxBackfillDays: 7, archiveRetentionDays: 90, execRetentionDays: 30,
+        maxBodyBytes: 2621440, dataSizeWarnBytes: 0,
+        archiveRetentionByCategory: { market: 90, news: 90, macro: 90, holdings: 90, derivatives: 90 },
+        sources: [],
+      },
+      base: {}, user: {}, revision: 3, writable: true,
+    },
+    async mutate(ops) { savedOps.push(...ops); return true },
+  }
+  let treeRound
+  await act(async () => {
+    treeRound = create(React.createElement(module.ConfigCard, { view: 'page', form: formRound, t: key => key }))
+  })
+  const execInput = treeRound.root.findAllByType('input').find(inst => inst.props.id === 'dc-execRetentionDays')
+  await act(async () => {
+    execInput.props.onChange({ target: { value: '31' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  await act(async () => {
+    findButton(treeRound.root, 'action.save').props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const bodyOp = savedOps.find(op => op.path.join('.') === 'maxBodyBytes')
+  assert.ok(!bodyOp, '2.5 MiB 取整展示为 3 MiB 时，改别的字段不得静默改写 maxBodyBytes')
+  console.log('PASS F3：MiB 取整漂移不静默改写 maxBodyBytes')
+  await act(async () => { treeRound.unmount() })
+}
+
+// ---- F6：数据浏览查询竞态：旧请求晚返回不得覆盖最新筛选结果 -----------------
+
+{
+  const queryResultB = {
+    generatedAt: '2026-11-30T03:00:00.000Z',
+    filters: { limit: 100, order: 'desc' },
+    total: 1, returned: 1, truncated: false, order: 'desc',
+    fields: ['title'],
+    quality: { ok: 1, suspicious: 0, sources: ['b'] },
+    source: 'index',
+    facts: [
+      { factId: 'fb1', revision: 1, category: 'news', sourceId: 'b', naturalKey: 'kb1', observedAt: '2026-11-30T02:00:00.000Z', collectedAt: '2026-11-30T02:01:00.000Z', ingestedAt: '2026-11-30T02:01:01.000Z', quality: { status: 'ok', rules: [] }, fields: { title: 'F6-唯一标记B', mediaName: '测试' } },
+    ],
+  }
+
+  const deferreds = []
+  const rpcF6 = {
+    async call(channel, method, payload) {
+      if (method === 'overview') return { ok: true, value: { status: { sources: [] } } }
+      if (method === 'query') {
+        return new Promise(resolve => {
+          deferreds.push({ resolve, payload })
+        })
+      }
+      return { ok: false, error: { code: 'unknown', message: 'unknown' } }
+    },
+  }
+
+  let f6Tree
+  await act(async () => {
+    f6Tree = create(React.createElement(module.DataBrowse, { rpc: rpcF6, t: key => key }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(deferreds.length, 1, 'F6：首次挂载应发起一次 query（A）')
+
+  // 改筛选触发第二次查询（B），此时 A、B 都在途。
+  const categorySelect = f6Tree.root.findAllByType('select')[0]
+  await act(async () => {
+    categorySelect.props.onChange({ target: { value: 'macro' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(deferreds.length, 2, 'F6：改筛选后应发起第二次 query（B）')
+
+  // A 先返回（B 仍在途）：旧请求既不能覆盖结果，也不能提前关闭 loading。
+  await act(async () => {
+    deferreds[0].resolve({ ok: true, value: queryResult })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  let f6Text = JSON.stringify(f6Tree.toJSON())
+  const filterBarA = f6Tree.root.find(node => node.props && typeof node.props.loading === 'boolean')
+  assert.equal(filterBarA.props.loading, true, 'F6：旧请求返回时不得提前关闭 loading')
+  assert.ok(!f6Text.includes('央行发布最新货币政策公告'), 'F6：被丢弃的 A 结果标题不得出现在界面')
+
+  // B 后返回：最新请求关闭 loading，界面显示 B 的内容。
+  await act(async () => {
+    deferreds[1].resolve({ ok: true, value: queryResultB })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  f6Text = JSON.stringify(f6Tree.toJSON())
+  const filterBarB = f6Tree.root.find(node => node.props && typeof node.props.loading === 'boolean')
+  assert.equal(filterBarB.props.loading, false, 'F6：最新请求返回后必须关闭 loading')
+  assert.ok(f6Text.includes('F6-唯一标记B'), 'F6：B 返回后界面应显示 B 内容')
+  console.log('PASS F6：查询竞态——过期结果不覆盖最新筛选，loading 由最新请求关闭')
+  await act(async () => { f6Tree.unmount() })
 }
 
 await act(async () => { tree.unmount(); configTree.unmount() })

@@ -21,7 +21,7 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
-    "test": "node build.mjs --test && node test/smoke.mjs && node test/adapters.mjs && node test/query.mjs && node test/export.mjs && node test/acceptance.mjs && node test/regression-p0.mjs && node test/regression-p0b.mjs && node test/regression-p1.mjs && node test/regression-p1b.mjs && node test/regression-p2.mjs && node test/regression-tier1.mjs && node test/regression-store.mjs && node test/regression-growth.mjs && node test/regression-config.mjs && node test/regression-toggle.mjs && node test/regression-contract.mjs && node test/regression-trust.mjs && node test/regression-socks5.mjs && node test/ui-render.mjs",
+    "test": "node build.mjs --test && node test/smoke.mjs && node test/adapters.mjs && node test/query.mjs && node test/export.mjs && node test/acceptance.mjs && node test/regression-p0.mjs && node test/regression-p0b.mjs && node test/regression-p1.mjs && node test/regression-p1b.mjs && node test/regression-p2.mjs && node test/regression-tier1.mjs && node test/regression-store.mjs && node test/regression-growth.mjs && node test/regression-config.mjs && node test/regression-toggle.mjs && node test/regression-contract.mjs && node test/regression-trust.mjs && node test/regression-socks5.mjs && node test/ui-render.mjs && node test/regression-review-fixes.mjs",
     "soak": "node build.mjs --test && node test/soak.mjs",
     "live": "node build.mjs && node scripts/live-check.mjs",
     "preview": "node build.mjs && node scripts/preview.mjs"

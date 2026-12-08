@@ -62,6 +62,11 @@ dsh plugin --profile desktop add dsh-collector@file:<本项目所在目录>
 | `maxBackfillDays` | `7` | 单次回补窗口上限，超出直接拒绝。 |
 | `archiveRetentionDays` | `90` | 归档保留天数，每次采集结束后清理过期归档。 |
 | `archiveRetentionByCategory` | `{}` | 按类别覆盖归档保留天数，如 `{ market: 30 }`；未列出的类别沿用上一条。 |
+| `execRetentionDays` | `30` | 执行记录保留天数；只清理运维记录，不影响已入库事实。 |
+| `dataSizeWarnBytes` | `2 GiB` | 数据目录磁盘告警阈值（字节）；`0` 表示不告警。 |
+| `maxBodyBytes` | `20 MiB` | 单个响应体字节上限，超限即中断并报错。 |
+| `proxyUrl` | `''` | 代理地址；留空直连。支持 `http` / `socks5` / `socks5h`，**不支持 `https:` 代理协议**（见下方「代理与凭据」）。 |
+| `allowEnvFallback` | `false` | 凭据服务未命中时，是否回退读取 `DSH_COLLECTOR_<ref>` 环境变量；默认关闭。 |
 | `dataDir` | `$DSH_HOME/collector` | 数据目录，非易变字段，在 profile 配置里改。 |
 | `sources[]` | 见下 | 来源列表，工具只能引用这里存在的 id。 |
 
@@ -77,7 +82,7 @@ expectedIntervalMinutes: 60    # 用于缺口提示（超过 3 倍视为缺口�
 symbol: BTCUSDT                # binance 交易对 / okx instId
 interval: 1h                   # binance 1h/1d，okx 1H/1D
 minIntervalMs: 1000            # 该来源最小请求间隔
-credentialRef: SOME_KEY        # 可选；解析顺序 credentials.resolve → 同名环境变量
+credentialRef: SOME_KEY        # 可选；先走凭据服务，未命中仅在 allowEnvFallback 开启时读 DSH_COLLECTOR_SOME_KEY
 endpoint: https://example.com/api?from={from}&to={to}   # 仅 http-json 必填
 secid: '1.000001'              # eastmoney 市场.代码
 klt: 101                       # eastmoney 周期：101 日线 / 60 小时线
@@ -87,6 +92,14 @@ rules:
   - { id: close-must-be-positive, kind: range, field: close, min: 0.000001 }
   - { id: close-jump-guard, kind: jump, field: close, maxJumpPct: 20 }
 ```
+
+### 代理与凭据
+
+**代理协议**：`proxyUrl` 只接受 `http`、`socks5`、`socks5h` 三种协议。`https:` 代理不在白名单内——当前实现用明文 HTTP 连代理端点，对 https 代理会连错端口且不做 TLS，能配上却必然失败，因此在校验阶段直接拒绝。需要走 https 代理时，请改用代理客户端对外暴露的 HTTP CONNECT 端口（通常形如 `http://127.0.0.1:7890`）。
+
+**凭据解析顺序**：先由宿主凭据服务 `credentials.resolve(ref)` 取值；未命中时**默认不读任何环境变量**。只有在配置里显式开启 `allowEnvFallback: true` 后，才回退读取带前缀的环境变量 `DSH_COLLECTOR_<ref>`（例如 `credentialRef: SOME_KEY` 对应 `DSH_COLLECTOR_SOME_KEY`）。错误日志与界面提示只展示协议、主机、端口，不会回显代理地址里的用户名密码。
+
+> **行为变更（升级注意）**：旧版本在凭据服务未命中时会直接读取与 `credentialRef` 同名的进程环境变量。**升级后旧的环境变量写法不再生效**：原先把密钥放在裸 `SOME_KEY` 环境变量里的配置，需要把环境变量改名为 `DSH_COLLECTOR_SOME_KEY`，并显式开启 `allowEnvFallback`，否则凭据解析不到。
 
 自然键口径（决定幂等是否有效，**不能含价格与抓取时间**）：
 
@@ -178,7 +191,7 @@ const report = await collector.status()
 ```powershell
 npm run build      # esbuild 产出 lib/index.js 与 lib/client.js
 npm run typecheck  # tsc 检查 Host 半侧
-npm test           # 构建 + 18 个离线测试（smoke / adapters / query / export / acceptance / 各 regression-* / ui-render；完整清单见 package.json 的 test 脚本）
+npm test           # 构建 + 20 个离线测试（smoke / adapters / query / export / acceptance / 各 regression-* / ui-render / review-fixes；完整清单见 package.json 的 test 脚本）
 npm run soak       # 压缩时长稳定性压测（替代 24h 长跑，输出里明确标注）
 npm run live       # 真实接口实采（需要网络），逐源打印结果并落 tmp/live-check/report-*.json
 ```

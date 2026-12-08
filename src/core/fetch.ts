@@ -38,8 +38,25 @@ export class FetchError extends Error {
 /** 这些错误码说明请求根本没到对方机器，重试没有意义，应当引导用户去改网络配置。 */
 export const BLOCKING_CODES = new Set(['BLOCKED'])
 
-/** 代理协议白名单。SOCKS5 不引第三方库，按 RFC 1928 手写握手。 */
-const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks5:', 'socks5h:'])
+/**
+ * 代理协议白名单。
+ *
+ * 刻意不含 https: —— 现在的实现是“用明文 http 连代理端点”，对 https 代理会连错端口且不做 TLS，
+ * 虽然能通过校验但请求必然失败。与其让用户对着“能配但不能用”的设置猜原因，
+ * 不如在校验阶段就明确拒绝，并把可用的替代方案写进错误消息。
+ * SOCKS5 不引第三方库，按 RFC 1928 手写握手。
+ */
+const PROXY_PROTOCOLS = new Set(['http:', 'socks5:', 'socks5h:'])
+
+/**
+ * 代理地址的展示标签：只含协议、主机、端口，不含用户名密码。
+ *
+ * 用途：所有日志、错误消息、UI 提示中的“这是哪个代理”都必须用它，
+ * 禁止直接拼 raw 字符串 —— 用户完全可能在代理 URL 里写账号密码。
+ */
+function proxyLabel(proxy: URL): string {
+  return `${proxy.protocol}//${proxy.hostname}${proxy.port ? `:${proxy.port}` : ''}`
+}
 
 /**
  * 解析并校验代理地址。
@@ -56,10 +73,12 @@ function parseProxyUrl(raw: string): URL {
   try {
     parsed = new URL(/^[a-z0-9+.-]+:\/\//i.test(text) ? text : `http://${text}`)
   } catch {
-    throw new FetchError('BLOCKED', `代理地址无法解析：${text}（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891）`)
+    // 不回显原文：解析失败的输入里可能带着用户名密码。
+    throw new FetchError('BLOCKED', '代理地址格式不正确（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891）')
   }
   if (!PROXY_PROTOCOLS.has(parsed.protocol)) {
-    throw new FetchError('BLOCKED', `不支持的代理协议 ${parsed.protocol}（支持 http / https / socks5 / socks5h）`)
+    // protocol 本身不含凭据，可以安全回显。
+    throw new FetchError('BLOCKED', `不支持的代理协议 ${parsed.protocol}（支持 http / socks5 / socks5h；https 代理请改用客户端的 HTTP CONNECT 端口）`)
   }
   return parsed
 }
@@ -147,6 +166,15 @@ export interface FetchResponse {
  */
 const lastBySite = new Map<string, number>()
 
+/**
+ * 站点串行链：每个站点一条 Promise 队列。
+ *
+ * 为什么不能在「等待前读、等待后写」上打补丁：读与写之间有 await，
+ * 中间的间隔是所有并发请求共同的盲区，读到的永远是「别人还没写进去的旧值」。
+ * 只有让“预约”这个动作本身串行，才能保证任意两次发请求的真实间隔 ≥ minIntervalMs。
+ */
+const siteQueue = new Map<string, Promise<unknown>>()
+
 function siteOf(url: string): string {
   try {
     const parsed = new URL(url)
@@ -156,9 +184,36 @@ function siteOf(url: string): string {
   }
 }
 
+/**
+ * 带取消语义的等待。util.ts 不能反向 import fetch.ts（避免循环依赖），
+ * 所以取消语义只在 fetch.ts 内部闭环；无 signal 时直接走原 sleep。
+ */
+async function sleepOrCancel(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return sleep(ms)
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(new FetchError('CANCELLED', '任务已取消')) }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** 申请该站点的下一个可用时刻：串行执行，返回“可以发了”的时刻。 */
+function reserveSiteSlot(site: string, intervalMs: number, signal?: AbortSignal): Promise<void> {
+  const prev = siteQueue.get(site) ?? Promise.resolve()
+  const mine = prev.catch(() => {}).then(async () => {
+    const wait = (lastBySite.get(site) ?? 0) + intervalMs - Date.now()
+    if (wait > 0) await sleepOrCancel(wait, signal)
+    lastBySite.set(site, Date.now())
+  })
+  // 链上只留“完成”信号，不传值；用 catch 吞掉，避免一个失败拖死整条链。
+  siteQueue.set(site, mine.catch(() => {}))
+  return mine
+}
+
 /** 仅供测试与自检使用：清空限流账本，避免用例之间互相拖慢。 */
 export function resetRateLimit(): void {
   lastBySite.clear()
+  siteQueue.clear()
 }
 
 /**
@@ -168,14 +223,16 @@ export function resetRateLimit(): void {
  * 早先它们统统被记成 `NETWORK`，和「对方 500」混在一档，于是
  * 界面上「Binance 采不到」和「东财限流」显示成同一种红色，用户根本不知道该改什么。
  */
-function classifyNetworkError(error: unknown, hasProxy: boolean): FetchError {
+function classifyNetworkError(error: unknown, hasProxy: boolean, proxyLabelText?: string): FetchError {
   if (error instanceof FetchError) return error
   const code = (error as { code?: string } | undefined)?.code ?? ''
   const detail = errorMessage(error)
   const hints: Record<string, string> = {
     ENOTFOUND: '域名解析失败，当前网络可能无法访问该站点',
     EAI_AGAIN: '域名解析超时，当前网络可能无法访问该站点',
-    ECONNREFUSED: hasProxy ? '代理拒绝了连接，请检查代理是否在运行' : '连接被拒绝，对端未监听该端口',
+    ECONNREFUSED: hasProxy
+      ? `代理拒绝了连接${proxyLabelText ? `（${proxyLabelText}）` : ''}，请检查代理是否在运行`
+      : '连接被拒绝，对端未监听该端口',
     ECONNRESET: '连接被对端重置，可能被中间网络设备拦截',
     ETIMEDOUT: '连接无法建立（超时）',
     EHOSTUNREACH: '主机不可达',
@@ -200,6 +257,7 @@ async function fetchViaProxy(
 ): Promise<FetchResponse> {
   const target = new URL(url)
   const proxy = parseProxyUrl(proxyUrl)
+  const proxyLabelText = proxyLabel(proxy)
   const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
   const auth = proxy.username
     ? `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}`
@@ -220,7 +278,7 @@ async function fetchViaProxy(
         signal,
         createConnection: () => tlsConnect(socket, target.hostname),
       } as import('node:https').RequestOptions, resolve)
-      req.on('error', error => reject(classifyNetworkError(error, true)))
+      req.on('error', error => reject(classifyNetworkError(error, true, proxyLabelText)))
       req.end()
     })
   } else if (isSocksProxy(proxy)) {
@@ -237,7 +295,7 @@ async function fetchViaProxy(
         signal,
         createConnection: () => socket,
       }, resolve)
-      req.on('error', error => reject(classifyNetworkError(error, true)))
+      req.on('error', error => reject(classifyNetworkError(error, true, proxyLabelText)))
       req.end()
     })
   } else {
@@ -251,7 +309,7 @@ async function fetchViaProxy(
         headers: { ...options.headers, host: target.host, ...(auth ? { 'proxy-authorization': auth } : {}) },
         signal,
       }, resolve)
-      req.on('error', error => reject(classifyNetworkError(error, true)))
+      req.on('error', error => reject(classifyNetworkError(error, true, proxyLabelText)))
       req.end()
     })
   }
@@ -279,7 +337,7 @@ async function fetchViaProxy(
       chunks.push(chunk)
     })
     response.on('end', () => resolve(Buffer.concat(chunks, total)))
-    response.on('error', error => reject(classifyNetworkError(error, true)))
+    response.on('error', error => reject(classifyNetworkError(error, true, proxyLabelText)))
   })
   return { status: response.statusCode ?? 0, headers, body, url }
 }
@@ -310,6 +368,7 @@ function openHttpTunnel(
   _timeoutMs: number,
 ): Promise<RawSocket> {
   const authority = `${target.hostname}:${target.port || 443}`
+  const proxyLabelText = proxyLabel(proxy)
   return new Promise((resolve, reject) => {
     let settled = false
     const req = httpRequest({
@@ -342,7 +401,7 @@ function openHttpTunnel(
       signal.removeEventListener('abort', onAbort)
       if (settled) return
       settled = true
-      reject(classifyNetworkError(error, true))
+      reject(classifyNetworkError(error, true, proxyLabelText))
     })
     req.end()
   })
@@ -367,7 +426,7 @@ const SOCKS5_REP_MESSAGES: Record<number, string> = {
 }
 
 /** 连接代理；单步超时，error/abort 统一转成 BLOCKED/CANCELLED。 */
-function connectToProxy(host: string, port: number, signal: AbortSignal, timeoutMs: number): Promise<RawSocket> {
+function connectToProxy(host: string, port: number, signal: AbortSignal, timeoutMs: number, proxyLabelText?: string): Promise<RawSocket> {
   return new Promise((resolve, reject) => {
     let settled = false
     const socket = netModule.connect({ host, port })
@@ -383,7 +442,7 @@ function connectToProxy(host: string, port: number, signal: AbortSignal, timeout
       settled = true
       cleanup()
       socket.destroy()
-      reject(error instanceof FetchError ? error : classifyNetworkError(error, true))
+      reject(error instanceof FetchError ? error : classifyNetworkError(error, true, proxyLabelText))
     }
     const onConnect = () => { if (!settled) { cleanup(); settled = true; resolve(socket) } }
     const onError = (error: Error) => fail(error)
@@ -401,7 +460,7 @@ function connectToProxy(host: string, port: number, signal: AbortSignal, timeout
  * 流式读取：应答可能分多个 TCP 段到达，不能 `await once('data')` 一次了事。
  * 内部维护缓冲区，累积够 n 字节才 resolve；多余字节留给下一次读取。
  */
-function createStreamReader(socket: RawSocket, timeoutMs: number) {
+function createStreamReader(socket: RawSocket, timeoutMs: number, proxyLabelText?: string) {
   let buffer = Buffer.alloc(0)
   let pending: { n: number; resolve: (b: Buffer) => void; reject: (e: unknown) => void } | null = null
 
@@ -410,7 +469,7 @@ function createStreamReader(socket: RawSocket, timeoutMs: number) {
     const p = pending
     pending = null
     socket.setTimeout(0)
-    p.reject(error instanceof FetchError ? error : classifyNetworkError(error, true))
+    p.reject(error instanceof FetchError ? error : classifyNetworkError(error, true, proxyLabelText))
   }
   const onData = (chunk: Buffer) => {
     buffer = Buffer.concat([buffer, chunk])
@@ -487,8 +546,9 @@ async function openSocks5Tunnel(
   timeoutMs: number,
 ): Promise<RawSocket> {
   const port = Number(proxy.port || 1080)
-  const socket = await connectToProxy(proxy.hostname, port, signal, timeoutMs)
-  const reader = createStreamReader(socket, timeoutMs)
+  const proxyLabelText = proxyLabel(proxy)
+  const socket = await connectToProxy(proxy.hostname, port, signal, timeoutMs, proxyLabelText)
+  const reader = createStreamReader(socket, timeoutMs, proxyLabelText)
 
   const onAbort = () => socket.destroy()
   signal.addEventListener('abort', onAbort, { once: true })
@@ -496,7 +556,7 @@ async function openSocks5Tunnel(
     reader.destroy()
     signal.removeEventListener('abort', onAbort)
     socket.destroy()
-    throw error instanceof FetchError ? error : classifyNetworkError(error, true)
+    throw error instanceof FetchError ? error : classifyNetworkError(error, true, proxyLabelText)
   }
 
   try {
@@ -564,10 +624,10 @@ export async function fetchText(url: string, options: FetchOptions): Promise<Fet
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     if (options.signal?.aborted) throw new FetchError('CANCELLED', '任务已取消')
     if (options.minIntervalMs && options.minIntervalMs > 0) {
-      const wait = (lastBySite.get(site) ?? 0) + options.minIntervalMs - Date.now()
-      if (wait > 0) await sleep(wait)
+      await reserveSiteSlot(site, options.minIntervalMs, options.signal)
+    } else {
+      lastBySite.set(site, Date.now())
     }
-    lastBySite.set(site, Date.now())
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new FetchError('TIMEOUT', `请求超时（${options.timeoutMs}ms）`)), options.timeoutMs)

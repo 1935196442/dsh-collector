@@ -324,6 +324,13 @@ export class CollectorEngine {
       record.counts.fetched = 1
       exec.counts.fetched += 1
 
+      // 适配器明确报告数据不齐时记下来，但不判失败：
+      // 采到的部分数据是真实且可用的，判失败会让用户丢掉已经拿到的内容。
+      if (raw.complete === false) {
+        record.incomplete = { reason: raw.incompleteReason ?? '数据可能不完整（原因未说明）' }
+        this.runtime.logger.warn('[collector] 来源 %s 数据不完整：%s', source.id, record.incomplete.reason)
+      }
+
       const archived = await this.archive.put({
         sourceId: source.id,
         category: source.category,
@@ -389,6 +396,8 @@ export class CollectorEngine {
         at: record.finishedAt,
         latestObservedAt: ingest.latestObservedAt,
         latestPeriod: ingest.latestPeriod,
+        // 把本次缺口带到来源状态上：状态页每 20 秒轮询一次，用户不必翻执行记录就能看见。
+        incompleteReason: record.incomplete?.reason,
       })
       return record
     } catch (error) {
@@ -476,6 +485,8 @@ export class CollectorEngine {
       error?: { code: string; message: string }
       latestObservedAt?: string
       latestPeriod?: string
+      /** 本次是否数据不齐；ok 且未传时清空上一次的缺口标记。 */
+      incompleteReason?: string
     },
   ): Promise<void> {
     const current = await this.store.readSourceState(source.id)
@@ -490,6 +501,14 @@ export class CollectorEngine {
       latestObservedAt: update.latestObservedAt ?? current?.latestObservedAt,
       latestPeriod: update.latestPeriod ?? current?.latestPeriod,
       lastExecId: update.execId,
+      // 数据不齐标记只反映「最近一次成功采集」的口径：
+      // 这次不齐就记下来，这次齐了就清掉。失败时保持原值（上次的缺口仍然成立），
+      // 否则一次网络故障会把「我知道数据不全」这条信息抹掉。
+      incomplete: update.incompleteReason
+        ? { reason: update.incompleteReason, at: update.at }
+        : update.ok
+          ? undefined
+          : current?.incomplete,
       updatedAt: update.at,
     }
     await this.store.writeSourceState(next)
@@ -743,6 +762,8 @@ export class CollectorEngine {
             ? probe?.message
             : undefined,
         probeAt: probe?.checkedAt,
+        // 数据缺口独立透出：来源可以是「健康」且「不完整」，两件事分开表达。
+        incomplete: state?.incomplete,
       })
     }
 

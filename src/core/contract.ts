@@ -93,6 +93,14 @@ export interface SourceExecution {
   emptyShape?: { reason: string; bodyBytes: number }
   /** 本次解析正常、但落在请求窗口内的记录为 0（如整点前几十秒采小时线）。正常情况，不算失败。 */
   windowEmpty?: boolean
+  /**
+   * 本次抓取数据不齐（分页触顶、接口截断等）。
+   *
+   * 与 emptyShape 的区别：emptyShape 是「有响应但解析不出东西」（结构漂移）；
+   * incomplete 是「解析出来了，但窗口内应该有更多」（数据缺口）。
+   * 二者都为真时，说明既有缺口又有漂移，界面优先显示 emptyShape。
+   */
+  incomplete?: { reason: string }
 }
 
 export interface ExecutionRecord {
@@ -119,6 +127,14 @@ export interface SourceState {
   latestObservedAt?: string
   latestPeriod?: string
   lastExecId?: string
+  /**
+   * 最近一次采集「数据不齐」的标记：那次确实采到了数据，但窗口内应该有更多。
+   *
+   * 与 lastError 正交：lastError 表示这次没采成，incomplete 表示采成了但不全。
+   * 来源可以同时是「健康」且「不完整」——例如分页触顶，采到的部分完全真实可用。
+   * 下次采集且数据完整时清空，避免旧缺口一直挂在界面上。
+   */
+  incomplete?: { reason: string; at: string }
   updatedAt: string
 }
 

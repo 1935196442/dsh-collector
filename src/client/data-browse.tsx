@@ -92,6 +92,9 @@ export function DataBrowse(props: DataBrowseProps) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [sources, setSources] = useState<BrowseSource[]>([])
   const alive = useRef(true)
+  // 查询序号：filters 一变就自动重查，旧请求晚返回时用序号丢弃过期结果，
+  // 避免「筛选栏是 B、图表却被后到的 A 覆盖」的竞态。
+  const querySeq = useRef(0)
 
   useEffect(() => {
     alive.current = true
@@ -120,6 +123,7 @@ export function DataBrowse(props: DataBrowseProps) {
       setError(`${t('browse.error')}：${t('dash.loading')}`)
       return
     }
+    const seq = ++querySeq.current
     setLoading(true)
     setError(null)
 
@@ -139,7 +143,8 @@ export function DataBrowse(props: DataBrowseProps) {
 
     try {
       const res = await rpc.call<QueryResult>('/collector', 'query', payload)
-      if (!alive.current) return
+      // 过期结果直接丢：只允许最新一次查询写结果、翻页与展开状态。
+      if (!alive.current || seq !== querySeq.current) return
       if (!res || res.ok !== true) {
         throw new Error(res?.error?.message ?? 'RPC failed')
       }
@@ -147,10 +152,11 @@ export function DataBrowse(props: DataBrowseProps) {
       setPage(0)
       setExpanded({})
     } catch (cause) {
-      if (!alive.current) return
+      if (!alive.current || seq !== querySeq.current) return
       setError(`${t('browse.error')}：${(cause as Error).message}`)
     } finally {
-      if (alive.current) setLoading(false)
+      // 只有最新请求能关 loading；旧请求返回不得提前结束加载态。
+      if (alive.current && seq === querySeq.current) setLoading(false)
     }
   }, [rpc, filters, t])
 

@@ -8,11 +8,13 @@ import type { CandidateFact } from '../core/contract.ts'
 import { fetchText } from '../core/fetch.ts'
 import { errorMessage, redactUrl, stableStringify } from '../core/util.ts'
 import type { FetchContext, ParseContext, RawFetch, SourceAdapter, EmNewsSource } from './types.ts'
-import { EM_REFERER, USER_AGENT, clampLimit, inWindow } from './shared.ts'
+import { EM_REFERER, USER_AGENT, inWindow } from './shared.ts'
 
 const ENDPOINT = 'https://np-listapi.eastmoney.com/comm/web/getNewsByColumns'
-const MAX_LIMIT = 50
-const DEFAULT_LIMIT = 20
+/** 单页条数上限。 */
+const PAGE_LIMIT = 50
+/** 最多翻 10 页。 */
+const MAX_PAGES = 10
 const DEFAULT_MIN_INTERVAL_MS = 1500
 const FIELDS = 'code,showTime,title,mediaName,summary,url,uniqueUrl'
 
@@ -30,39 +32,86 @@ function traceId(): string {
   return `trace-${Date.now()}-${randomBytes(3).toString('hex')}`
 }
 
+/**
+ * 合并多页新闻响应：外层仍是 `{ data: { list } }`（parse 读的是这个形状）。
+ * 翻页重叠的条目按 uniqueUrl（无则 code）去重后拼接。
+ */
+function mergeNewsBodies(pages: Buffer[]): Buffer {
+  const seen = new Set<string>()
+  const list: NewsItem[] = []
+  for (const page of pages) {
+    const obj = JSON.parse(page.toString('utf8')) as { data?: { list?: NewsItem[] } }
+    for (const item of obj.data?.list ?? []) {
+      const key = item.uniqueUrl?.trim() || item.code?.trim() || stableStringify(item)
+      if (seen.has(key)) continue
+      seen.add(key)
+      list.push(item)
+    }
+  }
+  return Buffer.from(JSON.stringify({ data: { list } }), 'utf8')
+}
+
 export function createEmNewsAdapter(source: EmNewsSource): SourceAdapter {
   return {
     source,
     async fetchRange(context: FetchContext): Promise<RawFetch> {
       if (context.signal.aborted) throw new Error('任务已取消')
       const column = source.column ?? '344'
-      const params = new URLSearchParams({
-        client: 'web',
-        biz: 'web_news_col',
-        column,
-        order: '1',
-        needInteractData: '0',
-        page_index: '1',
-        page_size: String(clampLimit(undefined, DEFAULT_LIMIT, MAX_LIMIT)),
-        fields: FIELDS,
-        req_trace: traceId(),
-      })
-      const url = `${ENDPOINT}?${params.toString()}`
-      const response = await fetchText(url, {
-        timeoutMs: context.timeoutMs,
-        retryLimit: context.retryLimit,
-        maxBodyBytes: context.maxBodyBytes,
-        headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
-        signal: context.signal,
-        minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
-        proxyUrl: context.proxyUrl,
-      })
+      const pages: Buffer[] = []
+      let truncated = false
+      let httpStatus: number | undefined
+      let contentType: string | undefined
+      let firstUrl = ''
+
+      for (let page = 1; page <= MAX_PAGES; page += 1) {
+        const params = new URLSearchParams({
+          client: 'web',
+          biz: 'web_news_col',
+          column,
+          order: '1',
+          needInteractData: '0',
+          page_index: String(page),
+          page_size: String(PAGE_LIMIT),
+          fields: FIELDS,
+          req_trace: traceId(), // 每页新 trace，东财要求每次请求不同
+        })
+        const url = `${ENDPOINT}?${params.toString()}`
+        if (page === 1) firstUrl = url
+        const response = await fetchText(url, {
+          timeoutMs: context.timeoutMs,
+          retryLimit: context.retryLimit,
+          maxBodyBytes: context.maxBodyBytes,
+          headers: { 'user-agent': USER_AGENT, referer: EM_REFERER, accept: 'application/json' },
+          signal: context.signal,
+          minIntervalMs: source.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS,
+          proxyUrl: context.proxyUrl,
+        })
+        httpStatus = response.status
+        contentType = response.headers['content-type']
+        pages.push(response.body)
+
+        let items: NewsItem[] = []
+        try {
+          const obj = JSON.parse(response.body.toString('utf8')) as { data?: { list?: NewsItem[] } }
+          items = Array.isArray(obj.data?.list) ? obj.data.list : []
+        } catch (error) {
+          throw new Error(`响应不是合法 JSON：${errorMessage(error)}`)
+        }
+        if (items.length === 0) break
+        const oldestMs = Math.min(...items.map(item => Date.parse(item.showTime ?? '')).filter(Number.isFinite))
+        if (Number.isFinite(oldestMs) && oldestMs < context.from.getTime()) break // 已翻到窗口外，停止
+        if (items.length < PAGE_LIMIT) break // 没有下一页了
+        if (page === MAX_PAGES) truncated = true
+      }
+
       return {
-        request: { method: 'GET', url: redactUrl(url), params: { from: context.from.toISOString(), to: context.to.toISOString() } },
-        httpStatus: response.status,
-        contentType: response.headers['content-type'],
-        body: response.body,
+        request: { method: 'GET', url: redactUrl(firstUrl), params: { from: context.from.toISOString(), to: context.to.toISOString(), pages: pages.length } },
+        httpStatus,
+        contentType,
+        body: mergeNewsBodies(pages),
         fetchedAt: new Date().toISOString(),
+        complete: !truncated,
+        ...(truncated ? { incompleteReason: `已翻 ${MAX_PAGES} 页仍未覆盖整个窗口，请缩短回补天数` } : {}),
       }
     },
     parse(body: Buffer, context: ParseContext): CandidateFact[] {
