@@ -157,13 +157,13 @@ function makeSourceNormalizer(logger: Logger): (value: SourceConfig[]) => Source
  * 钳到 RETENTION 边界；告警按内容去重，整个生命周期只打一次 —— settingsOf 每个 tick
  * 都会跑一遍，不能每 15 分钟刷同一行警告。默认值 90 不变，这里只兜越界值。
  */
-function makeRetentionClamp(logger: Logger): (days: number) => number {
+function makeRetentionClamp(logger: Logger): (days: number, label?: string) => number {
   const seen = new Set<string>()
-  return (days: number): number => {
+  return (days: number, label = 'archiveRetentionDays'): number => {
     const finite = Number.isFinite(days) ? days : RETENTION_DAYS_MIN
     if (finite >= RETENTION_DAYS_MIN && finite <= RETENTION_DAYS_MAX) return finite
     const clamped = Math.min(RETENTION_DAYS_MAX, Math.max(RETENTION_DAYS_MIN, finite))
-    const warning = `[collector] archiveRetentionDays=${days} 超出允许范围 [${RETENTION_DAYS_MIN}, ${RETENTION_DAYS_MAX}]，已钳制为 ${clamped}`
+    const warning = `[collector] ${label}=${days} 超出允许范围 [${RETENTION_DAYS_MIN}, ${RETENTION_DAYS_MAX}]，已钳制为 ${clamped}`
     if (!seen.has(warning)) {
       seen.add(warning)
       logger.warn(warning)
@@ -172,10 +172,28 @@ function makeRetentionClamp(logger: Logger): (days: number) => number {
   }
 }
 
+/** 按类别保留期同样要扛住“绕过 schema 直接构造 settings”的路径；未知类别直接丢弃。 */
+const RETENTION_CATEGORIES: ReadonlySet<string> = new Set<Category>(['market', 'news', 'macro', 'holdings', 'derivatives'])
+
+function clampRetentionByCategory(
+  raw: Partial<Record<Category, number>>,
+  clamp: (days: number, label?: string) => number,
+): Partial<Record<Category, number>> {
+  const out: Partial<Record<Category, number>> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [key, value] of Object.entries(raw)) {
+    if (!RETENTION_CATEGORIES.has(key)) continue
+    const days = Number(value)
+    if (!Number.isFinite(days)) continue
+    out[key as Category] = clamp(days, `archiveRetentionByCategory.${key}`)
+  }
+  return out
+}
+
 export function settingsOf(
   config: CollectorConfig,
   normalize = normalizeSources,
-  clampRetention: (days: number) => number = (days) => days,
+  clampRetention: (days: number, label?: string) => number = (days) => days,
 ): CollectorSettings {
   const byCategory = read<Partial<Record<Category, number>>>(config.archiveRetentionByCategory as VolatileLike<Partial<Record<Category, number>>>, {})
   return {
@@ -190,7 +208,7 @@ export function settingsOf(
     dataSizeWarnBytes: read(config.dataSizeWarnBytes, DATA_SIZE_WARN_BYTES_DEFAULT),
     maxBodyBytes: read(config.maxBodyBytes, 20 * 1024 * 1024),
     proxyUrl: (read<string>(config.proxyUrl as VolatileLike<string>, '') ?? '').trim() || undefined,
-    archiveRetentionByCategory: byCategory && typeof byCategory === 'object' ? byCategory : {},
+    archiveRetentionByCategory: clampRetentionByCategory(byCategory, clampRetention),
     sources: normalize(read(config.sources, [])),
   }
 }

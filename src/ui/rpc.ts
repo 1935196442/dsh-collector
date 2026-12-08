@@ -186,6 +186,10 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
       if (error instanceof CollectorError && error.code === 'COLLECTOR_CONFLICT') {
         return failure('conflict', error.message)
       }
+      // 配置里的来源 kind 不被识别：这是配置错误，不是运行时故障，给独立码便于前端引导去改配置。
+      if (error instanceof CollectorError && error.code === 'COLLECTOR_UNKNOWN_KIND') {
+        return failure('unknown-kind', error.message)
+      }
       return failure('failed', errorMessage(error))
     }
   }

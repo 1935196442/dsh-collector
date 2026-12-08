@@ -338,6 +338,36 @@ function execRecord(execId: string, startedAt: string): ExecutionRecord {
   ok('配置默认值：execRetentionDays=30，dataSizeWarnBytes=2 GiB')
 }
 
+// ---- 5b. 按类别保留期同样做二次钳制 ------------------------------------------
+
+{
+  const labels: string[] = []
+  // 模拟真实 clamp：把越界值钳到 [1, 3650]，并记录收到的是哪一项。
+  const clamp = (days: number, label?: string): number => {
+    labels.push(`${label ?? 'archiveRetentionDays'}:${days}`)
+    if (!Number.isFinite(days)) return 1
+    return Math.min(3650, Math.max(1, days))
+  }
+  const settings = settingsOf(
+    {
+      archiveRetentionDays: 0,
+      archiveRetentionByCategory: { market: 0, macro: 99999, bogus: 5, news: Number.NaN },
+    } as unknown as CollectorConfig,
+    undefined,
+    clamp,
+  )
+  assert.equal(settings.archiveRetentionDays, 1, '顶层保留期仍被钳制')
+  assert.deepEqual(
+    settings.archiveRetentionByCategory,
+    { market: 1, macro: 3650 },
+    '按类别保留期逐项钳制；未知类别与非法值丢弃',
+  )
+  assert.ok(labels.includes('archiveRetentionByCategory.market:0'), '告警标签要带类别名 market')
+  assert.ok(labels.includes('archiveRetentionByCategory.macro:99999'), '告警标签要带类别名 macro')
+  assert.ok(labels.includes('archiveRetentionDays:0'), '顶层标签保持 archiveRetentionDays')
+  ok('按类别保留期：逐项钳制、未知类别丢弃、标签带类别名')
+}
+
 // ---- 6. 清理遇到单文件失败不中断 ---------------------------------------------
 
 {

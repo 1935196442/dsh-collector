@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, type CollectorConfig } from '../src/index.ts'
 import type { SourceConfig } from '../src/sources/types.ts'
+import { createCollectorRpc } from '../src/ui/rpc.ts'
+import { CollectorError } from '../src/core/util.ts'
 
 const dataDir = await mkdtemp(join(tmpdir(), 'dsh-collector-accept-'))
 const disposers: (() => void)[] = []
@@ -224,6 +226,20 @@ try {
   assert.equal(guest.ok, false)
   assert.equal(guest.error.code, 'collector/forbidden')
   ok('RPC 鉴权：非 owner 请求被拒绝')
+
+  // 配置里的 kind 不认识时，RPC 应给独立错误码，而不是笼统的 failed —— 前端据此引导去改配置。
+  const unknownKindRpc = createCollectorRpc({
+    engine: async () => ({
+      status: async () => { throw new CollectorError('COLLECTOR_UNKNOWN_KIND', '未知来源类型：bogus') },
+    }) as never,
+    version: 'test',
+    logger: { warn: () => {} },
+  })
+  const unknownKind = await unknownKindRpc('overview', {}, undefined, owner) as { ok: boolean; error: { code: string; message: string } }
+  assert.equal(unknownKind.ok, false)
+  assert.equal(unknownKind.error.code, 'collector/unknown-kind')
+  assert.match(unknownKind.error.message, /未知来源类型/)
+  ok('RPC 错误码：COLLECTOR_UNKNOWN_KIND 映射为 collector/unknown-kind')
 
   console.log(`\n${passed} checks passed. data dir: ${dataDir}`)
 } finally {
