@@ -66,6 +66,8 @@ interface BrowseSource {
   sourceId: string
   label: string
   category: string
+  /** 该来源最新事实的观测时间；空状态时用来判断「有数据但在窗口外」。 */
+  latestObservedAt?: string
 }
 
 interface OverviewLike {
@@ -165,6 +167,24 @@ export function DataBrowse(props: DataBrowseProps) {
   }, [runQuery])
 
   const facts = result?.facts ?? []
+
+  /**
+   * 空状态区分「真的没有」和「有数据但在时间窗外」。
+   * 依据来自 overview 的 latestObservedAt（status 已有字段，不发新请求）。
+   *
+   * 只在「按来源看、且没有额外标的筛选」时提示：latestObservedAt 是来源级的，
+   * 若用户还筛了 symbol，来源有数据不代表该标的有数据，此时提示会把「这个标的从未采到」
+   * 误说成「只是时间窗太小」。宁可少提示，也不能给错归因。
+   */
+  const outsideWindow = (() => {
+    if (!filters.source || filters.symbol.trim() || !result) return undefined
+    const entry = sources.find(item => item.sourceId === filters.source)
+    if (!entry?.latestObservedAt) return undefined
+    const at = Date.parse(entry.latestObservedAt)
+    const from = Date.parse(result.filters.from ?? '')
+    if (!Number.isFinite(at) || !Number.isFinite(from) || at >= from) return undefined
+    return entry.latestObservedAt
+  })()
 
   // 一个标的一根 K 线序列。不同标的的价格量级差几个数量级（BTC 五万级、个股十几块），
   // 混在同一个坐标系里会把小值全压成一条线，所以按 symbol + sourceId 分组，各自成图。
@@ -274,11 +294,18 @@ export function DataBrowse(props: DataBrowseProps) {
       {loading && !result && <p className="dcx-muted">{t('browse.loading')}</p>}
 
       {result && !loading && facts.length === 0 && (
-        <p className="dcx-muted">
-          {filters.source
-            ? t('browse.emptyForSource', { s: filters.source, d: filters.days })
-            : t('browse.empty')}
-        </p>
+        <div className="browse-empty">
+          <p className="dcx-muted">
+            {filters.source
+              ? t('browse.emptyForSource', { s: filters.source, d: filters.days })
+              : t('browse.empty')}
+          </p>
+          {outsideWindow && (
+            <p className="dcx-warn-text" role="status">
+              {t('browse.emptyOutsideWindow', { s: filters.source, at: outsideWindow, d: filters.days })}
+            </p>
+          )}
+        </div>
       )}
 
       {result && facts.length > 0 && (
@@ -350,6 +377,8 @@ export const BROWSE_CSS = `
 .browse-field select, .browse-field input { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--dcx-line, rgba(127,127,137,.22)); background: transparent; color: inherit; font: inherit; min-width: 110px; }
 .browse-field input { min-width: 130px; }
 .browse-summary { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; opacity: .8; }
+.browse-empty { display: flex; flex-direction: column; gap: 4px; }
+.browse-empty p { margin: 0; }
 .browse-truncated { color: var(--dcx-warn, #d59a35); }
 .browse-degraded { color: var(--dcx-warn, #d59a35); cursor: help; }
 .browse-suspicious-inline { color: var(--dcx-bad, #e05b5b); }

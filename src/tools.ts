@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { CollectorEngine } from './core/collector.ts'
 import { buildCsv, buildJson, writeExportUnique } from './core/export.ts'
 import type { QueryInput } from './core/query.ts'
+import { reconcileFacts } from './core/reconcile.ts'
 import { defineTool } from './core/tool.ts'
 import { assertIsoBound } from './core/util.ts'
 
@@ -144,6 +145,51 @@ export function registerCollectorTools(tools: ToolRegistry, engine: CollectorEng
   }))
 
   tools.register(defineTool({
+    name: 'collector_reconcile',
+    description: '跨源对账：按标的把多个来源在同一统计期的数值放在一起比对，给出偏差率与分歧点。只读查询，不触发采集，不改数据。需要同一标的至少两个来源都采过。',
+    parameters: {
+      symbol: { type: 'string', description: '标的，如 BTCUSDT（必填）' },
+      from: { type: 'string', description: '起始时间（ISO 8601，闭区间）' },
+      to: { type: 'string', description: '结束时间（ISO 8601，闭区间）' },
+      field: { type: 'string', description: '要比对的数值字段，默认 close' },
+      thresholdPct: { type: 'number', description: '偏差率超过该百分比视为分歧，默认 1' },
+      limit: { type: 'number', description: '最多取多少条事实参与对账，默认 200，上限 1000' },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        symbol: { type: 'string' },
+        field: { type: 'string' },
+        thresholdPct: { type: 'number' },
+        compared: { type: 'number', description: '至少两来源、实际参与对账的统计期数' },
+        singleSource: { type: 'number', description: '只有一个来源、无法比对的统计期数' },
+        divergentCount: { type: 'number', description: '偏差超阈值的统计期数' },
+        factsAnalyzed: { type: 'number', description: '实际参与计算的事实条数' },
+        truncated: { type: 'boolean', description: '输入是否被 limit 截断；true 时对账只覆盖部分数据' },
+        groups: { type: 'array', items: { type: 'object' } },
+      },
+    },
+    async execute(args) {
+      const symbol = typeof args.symbol === 'string' ? args.symbol.trim().toUpperCase() : ''
+      if (!symbol) throw new Error('缺少 symbol')
+      const result = await engine.query({
+        symbol,
+        from: assertIsoBound(args.from as string | undefined, 'from')?.toISOString(),
+        to: assertIsoBound(args.to as string | undefined, 'to')?.toISOString(),
+        limit: (args.limit as number | undefined) ?? 200,
+        order: 'desc',
+      })
+      const thresholdRaw = args.thresholdPct as number | undefined
+      return reconcileFacts(result.facts, {
+        symbol,
+        field: args.field as string | undefined,
+        thresholdPct: thresholdRaw !== undefined && Number.isFinite(thresholdRaw) ? thresholdRaw : 1,
+        truncated: result.truncated,
+      })
+    },
+  }))
+
+  tools.register(defineTool({
     name: 'collector_export',
     description: '把查询结果导出为 CSV（UTF-8 BOM，Excel 直接打开不乱码）或 JSON 文件，写入插件数据目录的 exports/ 下并返回文件路径。只读查询，不触发采集。',
     parameters: {
@@ -164,6 +210,8 @@ export function registerCollectorTools(tools: ToolRegistry, engine: CollectorEng
         format: { type: 'string' },
         rows: { type: 'number' },
         bytes: { type: 'number' },
+        total: { type: 'number', description: '截断前的命中总数；rows < total 说明导出被 limit 截断' },
+        truncated: { type: 'boolean', description: '导出结果是否被截断' },
       },
     },
     async execute(args) {
@@ -179,6 +227,8 @@ export function registerCollectorTools(tools: ToolRegistry, engine: CollectorEng
         mime: payload.mime,
         rows: payload.rows,
         bytes: written.bytes,
+        total: payload.total,
+        truncated: payload.truncated,
       }
     },
   }))

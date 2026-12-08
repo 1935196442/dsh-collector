@@ -30,7 +30,7 @@
 - 解析：把来源格式映射为统一事实，保留来源时间、统计期、单位与原始字段；`parse` 是纯函数，归档重放复用它。
 - 校验：结构无效或明确违反来源约束的记录拒绝；跳变等异常标记 `suspicious` 但照常入库。
 - 落库：同一自然键按指纹去重，内容变化追加 revision，旧版本永不覆盖。
-- 暴露：6 个工具、1 个服务、2 个页面（采集 / 数据浏览）、6 个 RPC 端点。
+- 暴露：7 个工具、1 个服务、2 个页面（采集 / 数据浏览）、9 个 RPC 端点。
 
 不做：
 
@@ -144,7 +144,8 @@ rules:
 | `collector_selfcheck` | 快速自检；`deep: true` 额外探测已启用来源连通性（不触发采集） |
 | `collector_replay` | 按归档 id 重放，只走本地归档 |
 | `collector_query` | 按 `category / symbol / source / from / to / limit / order` 查事实，返回 `fields` + `quality` |
-| `collector_export` | 导出 CSV（UTF-8 BOM，Excel 直接打开）或 JSON 到 `<dataDir>/exports/` |
+| `collector_reconcile` | 跨源对账：按标的把多来源同一统计期的数值放一起比，给出偏差率与分歧点；只读，不触发采集 |
+| `collector_export` | 导出 CSV（UTF-8 BOM，Excel 直接打开）或 JSON 到 `<dataDir>/exports/`；返回值带 `total` / `truncated`，被 limit 截断时调用方可感知 |
 
 `collector_query` 只返回每个自然键的**最新 revision**，不会被历史修订撑大结果集。
 
@@ -205,6 +206,7 @@ npm run live       # 真实接口实采（需要网络），逐源打印结果�
 - **未做 24h 连续实跑**：稳定性以 `npm run soak`（300 轮完整采集链路 + 2400 次修订写入 + 堆内存采样）替代，结论与替代方式都写在输出里。
 - 宏观数据只接了东财数据中心的 CPI（`RPT_ECONOMY_CPI`）；统计局 `data.stats.gov.cn` 403、同花顺 `d.10jqka.com.cn` 连接失败，均未接入。要加 GDP/PMI/社融，复制 `em-macro` 来源并换 `reportName` 即可。
 - 东财接口有反爬与改版风险：归档已保存原始响应，接口变了可以 `collector_replay` 验证解析改动；单次抓取有条数上限与最小间隔。
+- **可重放窗口 = 归档保留期**：重放依赖 `archives/` 里的原始响应，默认 90 天（`archiveRetentionDays`）到期即被清理。过期后 `facts/` 里的解析结果仍在、仍可查询，但原始响应已删，**无法再重放验证解析改动**。需要长期可重放的类别（如 `macro`、`news`）请在 `archiveRetentionByCategory` 里单独调大保留天数。
 - 采集台的状态与操作来自插件自己的 `/collector` RPC（只接受 owner）；配置编辑仍只在“插件 → 采集插件 → 配置”的卡片里，避免两份配置来源。
 - `demo` 来源读包内夹具（日期固定 2026-11-28），只用于离线验证链路。
 - 存储层用文件实现，满足单机幂等与 revision 语义；跨机共享或多进程高并发写入需要换数据库实现。

@@ -694,4 +694,67 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
   await act(async () => { f6Tree.unmount() })
 }
 
+// ---- 假设1：窗口内 0 条，但来源最新数据在窗口外 → 必须说明「有数据在窗外」 ----
+{
+  const now = Date.parse('2026-12-08T00:00:00.000Z')
+  const from = new Date(now - 7 * 86_400_000).toISOString()
+  const emptyResult = {
+    ...queryResult,
+    filters: { from, to: new Date(now).toISOString(), limit: 100 },
+    total: 0,
+    returned: 0,
+    truncated: false,
+    facts: [],
+  }
+  const rpcW = {
+    async call(channel, method, payload) {
+      if (method === 'overview') {
+        return { ok: true, value: { status: { sources: [{
+          sourceId: 'demo-market', label: '演示', category: 'market',
+          latestObservedAt: '2026-11-28T00:00:00.000Z',
+        }] } } }
+      }
+      if (method === 'query') return { ok: true, value: emptyResult }
+      return { ok: false, error: { code: 'unknown', message: 'unknown' } }
+    },
+  }
+  const translations = []
+  const tW = (key, params) => { translations.push([key, params]); return key }
+  let wTree
+  await act(async () => {
+    wTree = create(React.createElement(module.DataBrowse, {
+      rpc: rpcW,
+      t: tW,
+      preset: { sourceId: 'demo-market', days: 7 },
+    }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const wText = JSON.stringify(wTree.toJSON())
+  assert.ok(wText.includes('browse.emptyForSource'), '按来源查 0 条时应显示来源级空状态')
+  assert.ok(wText.includes('browse.emptyOutsideWindow'), '来源最新数据在窗口外时必须提示，不能只说没数据')
+  const hintParams = translations.find(([key]) => key === 'browse.emptyOutsideWindow')?.[1]
+  assert.equal(hintParams?.at, '2026-11-28T00:00:00.000Z', '提示插值要带真实最新时间，便于用户判断该调多少天')
+  assert.equal(hintParams?.d, 7, '提示插值要带当前窗口天数')
+  console.log('PASS 假设1：窗口外数据有明确提示，带真实最新时间')
+  await act(async () => { wTree.unmount() })
+
+  // 带 symbol 筛选时不得复用来源级 latestObservedAt 归因：来源有数据 ≠ 该标的有数据。
+  const translationsS = []
+  const tS = (key, params) => { translationsS.push([key, params]); return key }
+  let sTree
+  await act(async () => {
+    sTree = create(React.createElement(module.DataBrowse, {
+      rpc: rpcW,
+      t: tS,
+      preset: { sourceId: 'demo-market', symbol: 'ETHUSDT', days: 7 },
+    }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const sText = JSON.stringify(sTree.toJSON())
+  assert.ok(sText.includes('browse.emptyForSource'), '带 symbol 且 0 条时仍应显示来源级空状态')
+  assert.ok(!sText.includes('browse.emptyOutsideWindow'), '带 symbol 时不得用来源级时间误报「窗口外」')
+  console.log('PASS 假设1 守卫：带 symbol 筛选时不误报窗口外')
+  await act(async () => { sTree.unmount() })
+}
+
 await act(async () => { tree.unmount(); configTree.unmount() })

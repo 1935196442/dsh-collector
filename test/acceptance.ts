@@ -125,7 +125,7 @@ try {
   assert.equal(collector.dataDir, dataDir)
   ok('服务暴露：其他插件通过 ctx.get("collector") 拿到服务对象（version 2.0.0）')
 
-  const expectedTools = ['collector_run', 'collector_status', 'collector_selfcheck', 'collector_replay', 'collector_query', 'collector_export']
+  const expectedTools = ['collector_run', 'collector_status', 'collector_selfcheck', 'collector_replay', 'collector_query', 'collector_reconcile', 'collector_export']
   for (const name of expectedTools) assert.ok(tools.has(name), `缺少工具 ${name}`)
   ok(`工具注册：${expectedTools.length} 个工具全部注册（${expectedTools.join(', ')}）`)
 
@@ -173,9 +173,13 @@ try {
     path: string
     rows: number
     bytes: number
+    total: number
+    truncated: boolean
   }
   const csv = await readFile(exported.path, 'utf8')
   assert.equal(exported.rows, 6)
+  assert.equal(exported.total, 6, '工具返回值必须带截断前总数')
+  assert.equal(exported.truncated, false, '未超 limit 时不得误报截断')
   assert.ok(csv.startsWith('\uFEFF'), 'CSV 必须带 UTF-8 BOM')
   assert.ok(csv.includes('\r\n'), 'CSV 必须用 CRLF 行尾')
   assert.ok(
@@ -183,6 +187,18 @@ try {
     'CSV 表头应符合约定',
   )
   ok(`collector_export：写出 CSV（${exported.bytes} 字节，BOM + CRLF + 表头正确）`)
+
+  // 截断可见性：limit=2 时库里有 6 条，工具必须回报 total=6 / truncated=true，
+  // 否则用户拿到的 CSV 看起来“完整”，实则丢了 4 条。
+  const clipped = await exportTool!.execute({ format: 'csv', category: 'market', limit: 2 }, { signal: new AbortController().signal }) as {
+    rows: number
+    total: number
+    truncated: boolean
+  }
+  assert.equal(clipped.rows, 2)
+  assert.equal(clipped.total, 6)
+  assert.equal(clipped.truncated, true)
+  ok('collector_export：截断时 rows<total 且 truncated=true，调用方可感知')
 
   assert.ok(rpc, 'RPC 未注册')
   assert.equal(rpc!.channel, '/collector')

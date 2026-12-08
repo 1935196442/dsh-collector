@@ -14,6 +14,10 @@ export interface ExportPayload {
   ext: 'csv' | 'json'
   filename: string
   rows: number
+  /** 查询命中数是否超过 limit 被截断。文件本身不带提示，靠工具返回值暴露给调用方。 */
+  truncated: boolean
+  /** 截断前的命中总数，与 rows 对照即可看出丢了多少。 */
+  total: number
 }
 
 const FIXED_COLUMNS = [
@@ -117,6 +121,8 @@ export function buildCsv(result: QueryResult): ExportPayload {
     ext: 'csv',
     filename: fileStem(result, 'csv'),
     rows: result.facts.length,
+    truncated: result.truncated,
+    total: result.total,
   }
 }
 
@@ -127,6 +133,8 @@ export function buildJson(result: QueryResult): ExportPayload {
     ext: 'json',
     filename: fileStem(result, 'json'),
     rows: result.facts.length,
+    truncated: result.truncated,
+    total: result.total,
   }
 }
 

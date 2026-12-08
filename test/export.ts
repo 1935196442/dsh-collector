@@ -102,4 +102,22 @@ assert.equal(csvCell(null), '')
 assert.equal(csvCell(undefined), '')
 ok('空字符串 / null / undefined 不触发防护')
 
+// 11. 截断信号随 payload 透出：文件正文不带提示，但调用方能拿到 total/truncated
+const truncatedResult: QueryResult = { ...makeResult({ v: 1 }), total: 7, returned: 1, truncated: true }
+const truncatedCsv = buildCsv(truncatedResult)
+const truncatedJson = buildJson(truncatedResult)
+assert.equal(truncatedCsv.rows, 1)
+assert.equal(truncatedCsv.total, 7)
+assert.equal(truncatedCsv.truncated, true)
+assert.equal(truncatedJson.total, 7)
+assert.equal(truncatedJson.truncated, true)
+assert.equal(/截断|truncated|total：7/.test(truncatedCsv.content), false, 'CSV 正文不得塞入提示，避免破坏表格结构')
+ok('截断信号 total/truncated 随 payload 透出，CSV 正文保持干净')
+
+// 12. 未截断时信号如实为 false
+const fullCsv = buildCsv(makeResult({ v: 2 }))
+assert.equal(fullCsv.truncated, false)
+assert.equal(fullCsv.total, 1)
+ok('未截断时 truncated=false、total=rows')
+
 console.log(`\n${passed} checks passed.`)
