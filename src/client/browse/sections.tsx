@@ -111,28 +111,64 @@ export interface DivergenceRow {
   observations: { sourceId: string; value: number }[]
 }
 
+/**
+ * 对账阈值可选项（%）。
+ * 0.5 用来抓「同一口径的取整差异」，10 只留明显错价 —— 中间的档位覆盖常见数据源的报价间隔。
+ */
+const THRESHOLD_OPTIONS = [0.5, 1, 2, 5, 10]
+
 export function DivergenceCard(props: {
   t: Translate
   rows: DivergenceRow[]
   compared: number
   divergentCount: number
+  /** 报告自己的阈值：文案里的 {p} 只能用它，否则新档位配旧数据会自相矛盾。 */
   thresholdPct: number
+  /**
+   * 用户刚选中的档位（可能还没有对应报告）。
+   * 只驱动下拉的显示，避免「改了档位但下拉不动」，也不许污染文案口径。
+   */
+  selectedThreshold?: number
+  /**
+   * 改阈值只管重新对账，不能让父组件重查事实：这条回调只上抛数值，
+   * 发请求的守卫（复用上一次 payload）留在 DataBrowse 里。
+   */
+  onThresholdChange?: (next: number) => void
 }) {
-  const { t, rows, compared, divergentCount, thresholdPct } = props
+  const { t, rows, compared, divergentCount, thresholdPct, selectedThreshold, onThresholdChange } = props
   // 只有一个来源时 compared=0，说明本次结果里根本没有可对账的多源数据，不占版面。
   if (compared === 0) return null
   // rows 只带前 N 条（满屏风险），头部计数仍是全量 —— 差额必须自己说出来，
   // 否则用户会以为「一共就这几条分歧」。
   const hidden = divergentCount - rows.length
+  const selected = selectedThreshold ?? thresholdPct
+  // 服务端可能带着列表外的阈值回来（旧报告 / 配置改过），补一条当前值，
+  // 否则下拉会落到空选项上，用户反而看不到自己正在用哪个口径。
+  const options = THRESHOLD_OPTIONS.includes(selected)
+    ? THRESHOLD_OPTIONS
+    : [...THRESHOLD_OPTIONS, selected].sort((a, b) => a - b)
   return (
     <section className="browse-card browse-reconcile">
       <div className="browse-card-head">
         <h2>{t('browse.reconcile.title')}</h2>
-        <span className={divergentCount > 0 ? 'browse-reconcile-bad' : 'browse-reconcile-ok'}>
-          {divergentCount > 0
-            ? t('browse.reconcile.divergent', { n: divergentCount, c: compared, p: thresholdPct })
-            : t('browse.reconcile.ok', { c: compared, p: thresholdPct })}
-        </span>
+        <div className="browse-reconcile-meta">
+          <span className={divergentCount > 0 ? 'browse-reconcile-bad' : 'browse-reconcile-ok'}>
+            {divergentCount > 0
+              ? t('browse.reconcile.divergent', { n: divergentCount, c: compared, p: thresholdPct })
+              : t('browse.reconcile.ok', { c: compared, p: thresholdPct })}
+          </span>
+          <label className="browse-reconcile-threshold">
+            <span>{t('browse.reconcile.threshold')}</span>
+            <select
+              className="browse-reconcile-threshold-select"
+              value={String(selected)}
+              disabled={!onThresholdChange}
+              onChange={event => onThresholdChange?.(Number(event.target.value))}
+            >
+              {options.map(value => <option key={value} value={String(value)}>{value}%</option>)}
+            </select>
+          </label>
+        </div>
       </div>
       {rows.length > 0 && (
         <div className="browse-reconcile-rows">

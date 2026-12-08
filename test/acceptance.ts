@@ -119,6 +119,7 @@ try {
       query(input: Record<string, unknown>): Promise<{ total: number; facts: { factId: string; category: string }[] }>
       status(): Promise<{ sources: { health: string }[]; storage: { facts: number } }>
       collect(input: Record<string, unknown>): Promise<{ counts: { written: number } }>
+      reconcile(input: Record<string, unknown>): Promise<{ compared: number; singleSource: number; divergentCount: number }>
       dataDir: string
     },
     'ctx.get("collector") 服务',
@@ -139,6 +140,15 @@ try {
   assert.equal(status.sources.find(source => source.health === 'ok') !== undefined, true)
   assert.equal(status.storage.facts, 6)
   ok('状态：来源 health=ok，事实数 6')
+
+  // 服务面（其他插件入口）也要能对账：它和采集台 RPC 共用引擎的同一个 reconcile 方法。
+  // demo 只有一个来源，所以这里同样是「不造假分歧」的证明：可比统计期必须为 0，
+  // 单来源的统计期计入 singleSource 而不是被静默丢弃。
+  const serviceReconcile = await collector.reconcile({ category: 'market' })
+  assert.equal(serviceReconcile.compared, 0, '单来源时服务面不得产生可比统计期')
+  assert.equal(serviceReconcile.divergentCount, 0, '单来源时服务面不得报分歧')
+  assert.ok(serviceReconcile.singleSource > 0, '单来源的统计期应计入 singleSource')
+  ok('服务面 reconcile：ctx.get("collector").reconcile 可用，单来源不造假分歧')
 
   const queryTool = tools.get('collector_query')
   assert.ok(queryTool)
@@ -235,44 +245,50 @@ try {
   assert.equal(rpcReconcile.value.truncated, false)
   ok('RPC reconcile：单来源不造假分歧，singleSource 如实计数')
 
-  // 多源分歧：RPC 必须把阈值参数真正传下去，并把 query 的截断标记带进报告。
-  const rpcFact = (sourceId: string, close: number, revision = 1) => ({
-    factId: `${sourceId}-${revision}`, revision, category: 'market' as const, sourceId,
-    symbol: 'BTCUSDT', naturalKey: `${sourceId}`, observedAt: '2026-12-01T00:00:00.000Z',
-    period: '2026-12-01', collectedAt: '2026-12-01T01:00:00.000Z',
-    ingestedAt: '2026-12-01T01:00:01.000Z', rawArchiveId: 'ra',
-    quality: { status: 'ok' as const, rules: [] }, fields: { close },
-  })
-  const divergentRpc = createCollectorRpc({
+  // 参数转发：路由现在只解析参数、把查询与比对交给 engine.reconcile，所以这里用一个
+  // 「转发探针」引擎验证 —— 阈值与字段确实传到了引擎，返回值原样进了 { ok, value } 信封。
+  // 真实的偏差计算由 core/reconcile.ts 承担（test/reconcile.ts 已覆盖），此处不再
+  // 另造一份多源事实自己算一遍，否则只是把同一份实现抄进测试里自证。
+  const forwards: {
+    input: Record<string, unknown>
+    options: { field?: string; thresholdPct?: number }
+  }[] = []
+  // 报告内容故意与真实数据无关，只用来确认「原样回传」时对象没有被重新拼装。
+  const cannedReport = {
+    symbol: 'BTCUSDT', field: 'close', thresholdPct: 1,
+    compared: 1, singleSource: 0, divergentCount: 1, factsAnalyzed: 2, truncated: true,
+    groups: [],
+  }
+  const forwardRpc = createCollectorRpc({
     engine: async () => ({
-      async query(input: Record<string, unknown>) {
-        return {
-          generatedAt: 'x', filters: input, total: 2, returned: 2, truncated: true,
-          order: 'desc', fields: ['close'], quality: { ok: 2, suspicious: 0, sources: ['binance', 'okx'] },
-          facts: [rpcFact('binance', 100), rpcFact('okx', 103)],
-          source: 'index',
-        }
+      async reconcile(input: Record<string, unknown>, options: { field?: string; thresholdPct?: number } = {}) {
+        forwards.push({ input, options })
+        return cannedReport
       },
     }) as never,
     version: 'test',
     logger: { warn: () => {} },
   })
-  const strict = await divergentRpc('reconcile', { symbol: 'BTCUSDT' }, undefined, owner) as {
+  const plainCall = await forwardRpc('reconcile', { symbol: 'BTCUSDT' }, undefined, owner) as {
     ok: boolean
-    value: { compared: number; divergentCount: number; truncated: boolean; thresholdPct: number }
+    value: typeof cannedReport
   }
-  assert.equal(strict.ok, true)
-  assert.equal(strict.value.compared, 1)
-  assert.equal(strict.value.divergentCount, 1, '3% 偏差在默认 1% 阈值下应判为分歧')
-  assert.equal(strict.value.thresholdPct, 1)
-  assert.equal(strict.value.truncated, true, '对账报告必须带上查询的截断标记')
-  const lax = await divergentRpc('reconcile', { symbol: 'BTCUSDT', thresholdPct: 5 }, undefined, owner) as {
+  assert.equal(plainCall.ok, true)
+  assert.equal(plainCall.value, cannedReport, '路由应把引擎返回值原样放进 ok 信封')
+  assert.equal(forwards.length, 1)
+  assert.equal(forwards[0].input.symbol, 'BTCUSDT', '筛选条件应原样转发给引擎')
+  assert.equal(forwards[0].options.thresholdPct, undefined, '未给阈值时不应编造默认值')
+  assert.equal('field' in forwards[0].options, false, '未给字段时不应传 field')
+
+  const tunedCall = await forwardRpc('reconcile', { symbol: 'BTCUSDT', thresholdPct: 5, field: ' close ' }, undefined, owner) as {
     ok: boolean
-    value: { divergentCount: number; thresholdPct: number }
+    value: typeof cannedReport
   }
-  assert.equal(lax.value.thresholdPct, 5, 'thresholdPct 必须真正传到对账层')
-  assert.equal(lax.value.divergentCount, 0, '放宽阈值后同样的 3% 不应再判为分歧')
-  ok('RPC reconcile：多源分歧可检出，阈值与截断标记如实传递')
+  assert.equal(tunedCall.ok, true)
+  assert.equal(forwards.length, 2)
+  assert.equal(forwards[1].options.thresholdPct, 5, 'thresholdPct 必须真正传到引擎')
+  assert.equal(forwards[1].options.field, 'close', 'field 应去空白后转发')
+  ok('RPC reconcile：阈值与字段转发给引擎，返回值进 { ok, value } 信封')
 
   const guest = await rpc!.handler('query', {}, undefined, { principal: { kind: 'guest' } }) as { ok: boolean; error: { code: string } }
   assert.equal(guest.ok, false)

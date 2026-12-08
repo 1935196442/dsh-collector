@@ -14,6 +14,7 @@ import {
 import { normalizeFact } from './parse.ts'
 import { validateFact } from './quality.ts'
 import { runQuery, type QueryInput, type QueryResult } from './query.ts'
+import { reconcileFacts, type ReconcileReport } from './reconcile.ts'
 import {
   classifyError, emptyShapeOf, gapHint, healthOf,
   type ConnectivityProbe, type CredentialStatus, type SelfcheckCheck, type SelfcheckReport,
@@ -601,6 +602,28 @@ export class CollectorEngine {
   /** 按类别/来源/标的/时间窗查已落库事实，返回最新 revision 与质量状态。 */
   async query(input: QueryInput): Promise<QueryResult> {
     return await runQuery(this.store, input)
+  }
+
+  /**
+   * 跨源对账：用 query 的同一套筛选取事实，再交给 reconcileFacts 比数值。
+   *
+   * 为什么独立成方法而不是让调用方自己 query + reconcileFacts：服务面（其他插件）与
+   * 采集台 RPC 现在都要这个能力，两处各拼一次的话，symbol / field / thresholdPct /
+   * truncated 的取值口径迟早会漂移 —— 尤其 truncated，漏传一次就会把「被 limit 截断的
+   * 部分数据」当成完整结论报出去。这里只做一次装配，真实比对逻辑仍然只在
+   * core/reconcile.ts，不复制到第二处。
+   */
+  async reconcile(
+    input: QueryInput,
+    options: { field?: string; thresholdPct?: number } = {},
+  ): Promise<ReconcileReport> {
+    const result = await this.query(input)
+    return reconcileFacts(result.facts, {
+      symbol: input.symbol ?? '',
+      ...(options.field === undefined ? {} : { field: options.field }),
+      ...(options.thresholdPct === undefined ? {} : { thresholdPct: options.thresholdPct }),
+      truncated: result.truncated,
+    })
   }
 
   // ---- 连通性 -------------------------------------------------------------

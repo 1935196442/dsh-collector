@@ -97,6 +97,19 @@ export function DataBrowse(props: DataBrowseProps) {
   const [page, setPage] = useState(0)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [sources, setSources] = useState<BrowseSource[]>([])
+  /**
+   * 对账阈值（%）：用户选中后会话内保持，切筛选重查也沿用，不回到 1。
+   * ref 是给 `runQuery` 读最新值的 —— 把 thresholdPct 列进 runQuery 的依赖，
+   * 每次拖动阈值都会触发整次事实查询（表格/K 线全部重拉），而这里只需要重算对账。
+   */
+  const [thresholdPct, setThresholdPct] = useState(1)
+  const thresholdRef = useRef(1)
+  /**
+   * 本次事实查询实际使用的 payload（from/to 是查询那一刻算出来的）。
+   * 改阈值时必须原样复用：若在回调里重新算时间窗口，对账范围会随秒级时间漂移，
+   * 与屏幕上那张表格对不上。
+   */
+  const lastPayloadRef = useRef<Record<string, unknown> | null>(null)
   const alive = useRef(true)
   // 查询序号：filters 一变就自动重查，旧请求晚返回时用序号丢弃过期结果，
   // 避免「筛选栏是 B、图表却被后到的 A 覆盖」的竞态。
@@ -124,6 +137,27 @@ export function DataBrowse(props: DataBrowseProps) {
     return () => { alive2 = false }
   }, [rpc])
 
+  /**
+   * 发一次对账请求。`seq` 是发起时的事实查询序号：阈值变更复用当前序号，
+   * 因此「筛选已切走但旧对账晚到」仍会被 `seq !== querySeq.current` 挡掉。
+   * 阈值显式放进 payload —— 不依赖服务端默认值，切换档位才可预测、可测。
+   */
+  const loadReconcile = useCallback(async (
+    payload: Record<string, unknown>,
+    seq: number,
+    threshold: number,
+  ): Promise<void> => {
+    if (!rpc) return
+    try {
+      const report = await rpc.call<ReconcileReport>('/collector', 'reconcile', { ...payload, thresholdPct: threshold })
+      if (!alive.current || seq !== querySeq.current) return
+      setReconcile(report?.ok === true ? report.value ?? null : null)
+    } catch {
+      // 对账是增强信息：失败就不显示这张卡，不影响主查询结果。
+      if (alive.current && seq === querySeq.current) setReconcile(null)
+    }
+  }, [rpc])
+
   const runQuery = useCallback(async (): Promise<void> => {
     if (!rpc) {
       setError(`${t('browse.error')}：${t('dash.loading')}`)
@@ -148,6 +182,9 @@ export function DataBrowse(props: DataBrowseProps) {
     const sourceTrim = filters.source.trim()
     if (sourceTrim) payload.source = sourceTrim
 
+    // 先记下 payload 再发请求：即便查询在途时用户改阈值，重算对账用的也是这一份窗口。
+    lastPayloadRef.current = payload
+
     try {
       const res = await rpc.call<QueryResult>('/collector', 'query', payload)
       // 过期结果直接丢：只允许最新一次查询写结果、翻页与展开状态。
@@ -162,13 +199,7 @@ export function DataBrowse(props: DataBrowseProps) {
       // 但走独立路由 —— `QueryResult` 有「不得多带键」的契约守卫，不能塞进返回值。
       // 只有一个来源时不可能有跨源分歧，直接跳过这次查询。
       if ((res.value?.quality.sources.length ?? 0) > 1) {
-        void rpc.call<ReconcileReport>('/collector', 'reconcile', payload).then(report => {
-          if (!alive.current || seq !== querySeq.current) return
-          setReconcile(report?.ok === true ? report.value ?? null : null)
-        }).catch(() => {
-          // 对账是增强信息：失败就不显示这张卡，不影响主查询结果。
-          if (alive.current && seq === querySeq.current) setReconcile(null)
-        })
+        void loadReconcile(payload, seq, thresholdRef.current)
       }
     } catch (cause) {
       if (!alive.current || seq !== querySeq.current) return
@@ -177,11 +208,23 @@ export function DataBrowse(props: DataBrowseProps) {
       // 只有最新请求能关 loading；旧请求返回不得提前结束加载态。
       if (alive.current && seq === querySeq.current) setLoading(false)
     }
-  }, [rpc, filters, t])
+  }, [rpc, filters, t, loadReconcile])
 
   useEffect(() => {
     void runQuery()
   }, [runQuery])
+
+  /**
+   * 改阈值只重算对账：事实、K 线、series 全部沿用上一次查询结果。
+   * 因此这里绝不能碰 filters / runQuery —— 组件重渲染就够了，数据不动。
+   */
+  const changeThreshold = useCallback((next: number) => {
+    if (!Number.isFinite(next) || next <= 0) return
+    thresholdRef.current = next
+    setThresholdPct(next)
+    const payload = lastPayloadRef.current
+    if (payload) void loadReconcile(payload, querySeq.current, next)
+  }, [loadReconcile])
 
   const facts = result?.facts ?? []
 
@@ -374,7 +417,11 @@ export function DataBrowse(props: DataBrowseProps) {
               rows={divergenceRows}
               compared={reconcile.compared}
               divergentCount={reconcile.divergentCount}
+              // 文案口径跟报告走、下拉跟用户选择走：切换在途期两者不同是事实，
+              // 硬凑成一个值就会让「偏差超过 5%」去描述按 1% 算出来的数据。
               thresholdPct={reconcile.thresholdPct}
+              selectedThreshold={thresholdPct}
+              onThresholdChange={changeThreshold}
             />
           )}
 
@@ -470,6 +517,9 @@ export const BROWSE_CSS = `
 .browse-reconcile-spread { font-size: 12px; color: var(--dcx-bad, #e05b5b); text-align: right; }
 .browse-reconcile-bad { font-size: 12px; color: var(--dcx-bad, #e05b5b); }
 .browse-reconcile-ok { font-size: 12px; color: var(--dcx-ok, #2fa36b); }
+.browse-reconcile-meta { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.browse-reconcile-threshold { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .85; }
+.browse-reconcile-threshold select { padding: 3px 6px; border-radius: 8px; border: 1px solid var(--dcx-line, rgba(127,127,137,.22)); background: transparent; color: inherit; font: inherit; font-size: 12px; }
 @media (max-width: 980px) {
   .browse-row { grid-template-columns: 90px 120px 100px 90px; }
   .browse-row .browse-cell:nth-child(5), .browse-row .browse-cell:nth-child(6) { display: none; }

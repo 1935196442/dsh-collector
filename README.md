@@ -158,7 +158,7 @@ const facts = await collector.query({ category: 'market', symbol: 'BTCUSDT', lim
 const report = await collector.status()
 ```
 
-服务面：`version` / `dataDir` / `query` / `status` / `collect` / `selfcheck` / `archives` / `executions`。只暴露读与受控触发，不暴露存储与适配器。
+服务面：`version` / `dataDir` / `query` / `reconcile` / `status` / `collect` / `selfcheck` / `archives` / `executions`。只暴露读与受控触发，不暴露存储与适配器。
 
 ## 数据目录
 

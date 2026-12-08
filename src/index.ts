@@ -389,6 +389,8 @@ export function apply(ctx: Context, config: CollectorConfig): void {
       version: PLUGIN_VERSION,
       dataDir,
       query: (input: QueryInput): Promise<QueryResult> => engine.query(input),
+      /** 跨源对账：与 RPC 的 reconcile 路由共用引擎方法，避免两处口径漂移。 */
+      reconcile: (input: QueryInput, options: { field?: string; thresholdPct?: number } = {}) => engine.reconcile(input, options),
       status: () => engine.status(),
       collect: (input: Parameters<CollectorEngine['collect']>[0]) => engine.collect(input),
       selfcheck: (mode: 'quick' | 'deep' = 'quick') => engine.selfcheck(mode),

@@ -786,11 +786,16 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
     }],
   }
   const reconcileCalls = []
+  const queryCalls = []
+  // 阈值 5% 时这两条报价（100 / 104）落在口径内，报告应转为「一致」。
+  const reportFor = payload => (payload?.thresholdPct === 5
+    ? { ...divergentReport, thresholdPct: 5, divergentCount: 0, groups: [] }
+    : divergentReport)
   const rpcR = {
     async call(channel, method, payload) {
       if (method === 'overview') return { ok: true, value: { status: { sources: [] } } }
-      if (method === 'query') return { ok: true, value: mkResult(['binance', 'okx'], marketFacts) }
-      if (method === 'reconcile') { reconcileCalls.push(payload); return { ok: true, value: divergentReport } }
+      if (method === 'query') { queryCalls.push(payload); return { ok: true, value: mkResult(['binance', 'okx'], marketFacts) } }
+      if (method === 'reconcile') { reconcileCalls.push(payload); return { ok: true, value: reportFor(payload) } }
       return { ok: false, error: { code: 'unknown', message: 'unknown' } }
     },
   }
@@ -814,7 +819,45 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
   assert.equal(divergentParams?.n, 1, '分歧文案要带分歧组数')
   assert.equal(divergentParams?.c, 1, '分歧文案要带可比统计期数')
   assert.equal(divergentParams?.p, 1, '分歧文案要带当前阈值，用户才知道口径')
+  assert.equal(reconcileCalls[0]?.thresholdPct, 1, '首次对账必须显式带上默认阈值 1，不依赖服务端默认值')
   console.log('PASS 跨源对账：多源偏差在界面上可见，带来源、偏差率与阈值')
+
+  // 阈值可调：改档位只重算对账，事实查询一次都不能多发（表格/K 线不该动）。
+  const queryCallsBefore = queryCalls.length
+  const thresholdSelect = () => rTree.root.findAll(node =>
+    node.type === 'select'
+    && typeof node.props.className === 'string'
+    && node.props.className.includes('browse-reconcile-threshold-select'))[0]
+  assert.ok(thresholdSelect(), '对账卡片应提供一个阈值下拉')
+  assert.equal(thresholdSelect().props.value, '1', '下拉初始值应是当前阈值')
+  await act(async () => {
+    thresholdSelect().props.onChange({ target: { value: '5' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(reconcileCalls.length, 2, '改阈值应只重发一次对账请求')
+  assert.equal(reconcileCalls[1].thresholdPct, 5, '第二次对账必须带上用户选的阈值')
+  assert.equal(reconcileCalls[1].from, reconcileCalls[0].from, '重算对账要复用上次查询的时间窗口，不能重新取 now')
+  assert.equal(reconcileCalls[1].to, reconcileCalls[0].to, '时间窗口上界同样必须复用')
+  assert.equal(queryCalls.length, queryCallsBefore, '改阈值不得重新查询事实')
+  const rTextAfter = JSON.stringify(rTree.toJSON())
+  assert.ok(rTextAfter.includes('browse.reconcile.ok'), '阈值放宽到 5% 后应显示「一致」')
+  assert.ok(!rTextAfter.includes('browse-reconcile-row'), '一致时不得残留分歧行')
+  assert.equal(thresholdSelect().props.value, '5', '下拉要停在新阈值上')
+  console.log('PASS 跨源对账：阈值可调，只重算对账、不重查事实')
+
+  // 阈值在会话内保持：重新查询后仍用 5%，不被打回默认 1。
+  const rerunBtn = rTree.root.findAllByType('button').find(node =>
+    typeof node.props.className === 'string' && node.props.className.includes('dcx-btn-primary'))
+  await act(async () => {
+    rerunBtn.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(queryCalls.length, queryCallsBefore + 1, '点查询应重新查事实')
+  assert.equal(reconcileCalls[reconcileCalls.length - 1].thresholdPct, 5, '重查事实后阈值应保持用户选择')
+  console.log('PASS 跨源对账：阈值在会话内保持，不随查询重置')
+
   await act(async () => { rTree.unmount() })
 
   // 单来源：compare=0，不渲染卡片（也不能因为“没有分歧”而报「一致」）。
@@ -875,6 +918,73 @@ console.log('PASS 配置卡片渲染：开关、数值字段与来源列表')
   assert.equal(manyParams?.n, 11, '头部计数必须是全量分歧数，不能被展示上限带偏')
   console.log('PASS 跨源对账：展示上限有明确提示，头部计数仍是全量')
   await act(async () => { mTree.unmount() })
+
+  // 切档在途期：新报告还没回来，头部文案必须继续按旧报告自己的阈值说话，
+  // 否则会出现「1 个统计期偏差超过 5%」——那个 1 其实是按 1% 算出来的。
+  // 用可控 Promise 卡住第二次 reconcile，才有一段真实可断言的在途窗口。
+  const deferred = () => {
+    let settle
+    const promise = new Promise(resolve => { settle = resolve })
+    return { promise, settle }
+  }
+  const firstReconcile = deferred()
+  const secondReconcile = deferred()
+  const deferredQueue = [firstReconcile, secondReconcile]
+  let deferredIndex = 0
+  const rpcT = {
+    async call(channel, method) {
+      if (method === 'overview') return { ok: true, value: { status: { sources: [] } } }
+      if (method === 'query') return { ok: true, value: mkResult(['binance', 'okx'], marketFacts) }
+      if (method === 'reconcile') {
+        const slot = deferredQueue[deferredIndex++]
+        return slot ? slot.promise : { ok: true, value: divergentReport }
+      }
+      return { ok: false, error: { code: 'unknown', message: 'unknown' } }
+    },
+  }
+  const translationsT = []
+  let tTree
+  await act(async () => {
+    tTree = create(React.createElement(module.DataBrowse, {
+      rpc: rpcT,
+      t: (key, params) => { translationsT.push([key, params]); return key },
+    }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.ok(!JSON.stringify(tTree.toJSON()).includes('browse.reconcile.title'), '首次对账未返回时不应提前渲染卡片')
+  await act(async () => {
+    firstReconcile.settle({ ok: true, value: divergentReport })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const thresholdSelectT = () => tTree.root.findAll(node =>
+    node.type === 'select'
+    && typeof node.props.className === 'string'
+    && node.props.className.includes('browse-reconcile-threshold-select'))[0]
+  assert.equal(thresholdSelectT().props.value, '1', '首次报告回来后下拉应停在报告阈值')
+  await act(async () => {
+    thresholdSelectT().props.onChange({ target: { value: '5' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.equal(thresholdSelectT().props.value, '5', '选了新档位，下拉要立刻跟着动')
+  const inFlightParams = [...translationsT].reverse()
+    .find(([key]) => key === 'browse.reconcile.divergent')?.[1]
+  assert.equal(inFlightParams?.p, 1, '新报告未到前，头部阈值必须沿用旧报告的 1，不能提前写 5')
+  await act(async () => {
+    secondReconcile.settle({ ok: true, value: { ...divergentReport, thresholdPct: 5, divergentCount: 0, groups: [] } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  const tText = JSON.stringify(tTree.toJSON())
+  assert.ok(tText.includes('browse.reconcile.ok'), '新报告回来后应显示「一致」')
+  const settledParams = [...translationsT].reverse()
+    .find(([key]) => key === 'browse.reconcile.ok')?.[1]
+  assert.equal(settledParams?.p, 5, '新报告的文案阈值要跟着报告变成 5')
+  assert.equal(thresholdSelectT().props.value, '5', '报告回来后下拉仍停在用户选的档位')
+  console.log('PASS 跨源对账：切档在途期文案留在旧口径，下拉已是新档位')
+  await act(async () => { tTree.unmount() })
 }
 
 await act(async () => { tree.unmount(); configTree.unmount() })

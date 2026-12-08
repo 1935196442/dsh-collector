@@ -6,7 +6,6 @@
 import type { CollectorEngine } from '../core/collector.ts'
 import { buildCsv, buildJson } from '../core/export.ts'
 import type { QueryInput } from '../core/query.ts'
-import { reconcileFacts } from '../core/reconcile.ts'
 import { CollectorError, errorMessage } from '../core/util.ts'
 
 export interface UiRpcDeps {
@@ -168,21 +167,19 @@ export function createCollectorRpc(deps: UiRpcDeps): CollectorRpcHandler {
      * 所以计算只能留在宿主侧、用独立路由回传。
      *
      * 复用 `queryInput` 的解析：筛选条件与 query 完全同源，窗口/limit/类别口径不会漂。
-     * `truncated` 取本次查询自己的截断标记 —— 对账只覆盖返回的这部分事实。
+     * 查询与比对都交给 `engine.reconcile`：服务面（其他插件）走的是同一个方法，
+     * 口径只维护一份；这里只剩参数解析与信封包装。
      */
     async reconcile(payload): Promise<unknown> {
       const engine = await deps.engine()
-      const result = await engine.query(queryInput(payload))
       const field = typeof payload.field === 'string' && payload.field.trim() !== ''
         ? payload.field.trim()
         : undefined
       const thresholdRaw = Number(payload.thresholdPct)
       const thresholdPct = Number.isFinite(thresholdRaw) ? Math.max(0, thresholdRaw) : undefined
-      return reconcileFacts(result.facts, {
-        symbol: result.filters.symbol ?? '',
+      return engine.reconcile(queryInput(payload), {
         ...(field ? { field } : {}),
         ...(thresholdPct === undefined ? {} : { thresholdPct }),
-        truncated: result.truncated,
       })
     },
 
